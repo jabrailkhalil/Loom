@@ -1,4 +1,4 @@
-name: Compare whole frames, slices and fixed-size words
+name: Check the lifetime and bounds of Swift byte spans
 on:
   push:
     branches: [validation/loom-prize-probes-dec22]
@@ -8,6 +8,10 @@ jobs:
   probes:
     if: github.repository == 'jabrailkhalil/Loom'
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['6.2.3','6.3.3']
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -24,14 +28,14 @@ jobs:
           set -euo pipefail
           git -C candidate worktree add --detach "$PWD/original" 52f1a85c4199f37a7952f6405858ed9b689f19da
           python3 extract.py original candidate
-          python3 variants.py
+          python3 probe_bytes.py
       - name: Import Swift signing keys
         if: success() || failure()
         run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
       - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
         if: success() || failure()
         with:
-          swift-version: '6.2.3'
+          swift-version: ${{ matrix.version }}
       - name: Compare Swift word packing with independent bytes
         if: success() || failure()
         run: |
@@ -44,14 +48,14 @@ jobs:
             swiftc -package-name Loom -O -I "$label" -L "$label" -lLoomWireBytes "$label.swift" -o "$label/probe"
           }
           compile_probe original base
-          compile_probe candidate head
-          for label in span slice fixed; do
-            swiftc -package-name Loom -O -I base -L base -lLoomWireBytes "$label.swift" -o "$label-probe"
+          for label in bytes timed; do
+            swiftc -package-name Loom -strict-memory-safety -warnings-as-errors -O -I base -L base -lLoomWireBytes "$label.swift" -o "$label-probe"
           done
+          ./bytes-probe | grep STRESS
           for i in {1..5}; do
-            for v in base head span slice fixed fixed slice span head base; do
+            for v in base timed timed base; do
               cmd="./$v-probe"
-              if [[ "$v" == base || "$v" == head ]]; then cmd="./$v/probe"; fi
+              if [[ "$v" == base ]]; then cmd="./$v/probe"; fi
               "$cmd" | sed "s/^/$v /"
             done
           done
