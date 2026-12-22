@@ -1,4 +1,4 @@
-name: Check full rebuild and retained geometry against an unchanged inlined control
+name: Validate published GPUI words and linked grid boundaries
 on:
   push:
     branches: [validation/loom-prize-probes-dec22]
@@ -20,8 +20,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: candidate
-          fetch-depth: 3
-          ref: 52decfa2d0bfd589d6182b79cbbb689c6ea261ad
+          fetch-depth: 5
+          ref: ee61bece9302428ff68424f5886afdc633bcfac0
           persist-credentials: false
       - name: Use unchanged List and frame readers with resource-free tiles
         run: |
@@ -45,8 +45,80 @@ jobs:
           EOF
           cp candidate/Devkit/gpui/Cargo.lock Cargo.lock
           rustc --version
-          python3 grid_compare.py
-          for variant in control hint fast mixed state clip short both; do
-            cp "src/$variant.rs" src/head.rs
-            cargo run --release | sed "s/^/$variant /"
+          sed -n '/^    fn quad(/,/^    }/p; /^    fn enc(/,/^    }/p; /^    fn kept_tiles_follow_the_new_zoom_and_scroll(/,/^    }/p' candidate/Devkit/gpui/src/v2/damage.rs > src/gridtest.rs
+          cat >> src/main.rs <<'EOF'
+          mod check {
+              use super::{head::List, DevicePixels, Size};
+              fn size(width:DevicePixels, height:DevicePixels) -> Size<DevicePixels> { Size{width,height} }
+              include!("gridtest.rs");
+              #[test]
+              fn exercise_regression() { kept_tiles_follow_the_new_zoom_and_scroll() }
+          }
+          EOF
+          cargo test --release
+          cargo run --release
+          python3 extract.py original candidate
+          rustc --edition 2024 -O compare.rs
+          ./compare
+
+  words:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['6.2.3', '6.3.3', '6.4.3']
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          fetch-depth: 5
+          ref: ee61bece9302428ff68424f5886afdc633bcfac0
+          persist-credentials: false
+      - name: Extract both implementations without edits
+        run: |
+          set -euo pipefail
+          git -C candidate worktree add --detach "$PWD/original" 52f1a85c4199f37a7952f6405858ed9b689f19da
+          python3 extract.py original candidate
+          python3 - <<'PY'
+          from pathlib import Path
+          code=Path('head.swift').read_text()
+          stress=Path('probe_bytes.py').read_text().split('trial + """',1)[1].split('"""',1)[0]
+          Path('bytes.swift').write_text(code+stress)
+          Path('timed.swift').write_text(code)
+          PY
+      - name: Import Swift signing keys
+        if: success() || failure()
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: success() || failure()
+        with:
+          swift-version: ${{ matrix.version }}
+      - name: Compare Swift word packing with independent bytes
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          swift --version
+          function compile_probe() {
+            local dir=$1 label=$2
+            mkdir "$label"
+            swiftc -package-name Loom -O -module-name LoomWireBytes -emit-module -emit-module-path "$label/LoomWireBytes.swiftmodule" -emit-library -static "$dir/Sources/LoomWireBytes/WireBytes.swift" -o "$label/libLoomWireBytes.a"
+            swiftc -package-name Loom -O -I "$label" -L "$label" -lLoomWireBytes "$label.swift" -o "$label/probe"
+          }
+          diff -q original/Sources/LoomWireBytes/WireBytes.swift candidate/Sources/LoomWireBytes/WireBytes.swift
+          compile_probe original base
+          for label in bytes timed; do
+            swiftc -package-name Loom -strict-memory-safety -warnings-as-errors -O -I base -L base -lLoomWireBytes "$label.swift" -o "$label-probe"
+          done
+          ./bytes-probe | grep STRESS
+          for i in {1..5}; do
+            for v in base timed timed base; do
+              cmd="./$v-probe"
+              if [[ "$v" == base ]]; then cmd="./$v/probe"; fi
+              "$cmd" | sed "s/^/$v /"
+            done
           done
