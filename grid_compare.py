@@ -36,5 +36,19 @@ cached=replace(cached, '    let positive_scale = m.kx == 0. && m.ky == 0. && m.s
 cached=cached.replace('map(m, ', 'map(m, space.scaled, ')
 def inline(s):
     return replace(s, 'fn map(', '#[inline(always)]\nfn map(')
-for name,variant in dict(original=head,forced=inline(head),split=split,hinted=inline(split),early=early,cached=inline(cached)).items():
+eager=replace(head, 'm.kx == 0. && m.ky == 0. && m.sx > 0. && m.sy > 0.', '(m.kx == 0.) & (m.ky == 0.) & (m.sx > 0.) & (m.sy > 0.)')
+eager=replace(eager, 'if positive_scale && w > 0. && h > 0.', 'if positive_scale & (w > 0.) & (h > 0.)')
+def bounds(s):
+    return replace(s, 'if positive_scale && w > 0. && h > 0.', 'if positive_scale & (w > 0.) & (h > 0.)')
+def clipped(s):
+    return replace(s, '''item
+                .local
+                .and_then(|area| map(m, area))
+                .zip(space.clip)
+                .and_then(|(a, b)| intersection(a, b))''','''item.local.zip(space.clip)
+                .and_then(|(area, clip)| intersection(map(m, area)?, clip))''')
+def hint(s):
+    return replace(s,'fn map(', '#[inline]\nfn map(')
+
+for name,variant in dict(control=inline(base),hint=hint(head),fast=inline(eager),mixed=inline(bounds(head)),state=inline(bounds(cached)),clip=inline(clipped(head)),short=clipped(base),both=inline(clipped(eager))).items():
     (src/(name+'.rs')).write_text(variant)

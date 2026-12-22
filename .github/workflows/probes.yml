@@ -1,4 +1,4 @@
-name: Compare linked tile geometry on arm64 and x86_64
+name: Check full rebuild and retained geometry against an unchanged inlined control
 on:
   push:
     branches: [validation/loom-prize-probes-dec22]
@@ -46,7 +46,7 @@ jobs:
           cp candidate/Devkit/gpui/Cargo.lock Cargo.lock
           rustc --version
           python3 grid_compare.py
-          for variant in original forced split hinted early cached; do
+          for variant in control hint fast mixed state clip short both; do
             cp "src/$variant.rs" src/head.rs
             cargo run --release | sed "s/^/$variant /"
           done
