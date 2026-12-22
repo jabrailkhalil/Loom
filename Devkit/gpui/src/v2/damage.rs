@@ -236,6 +236,40 @@ mod tests {
     }
 
     #[test]
+    fn kept_tiles_follow_the_new_zoom_and_scroll() {
+        let viewport = size(DevicePixels(320), DevicePixels(240));
+        let mut tiles = List::default();
+        let mut raw = Vec::new();
+        for i in 0..64 {
+            let tile = quad((i % 8) as f32 * 24., (i / 8) as f32 * 20., 20., 16., 0xff0000ff);
+            tiles.push(3, &tile, None, None, None, None).unwrap();
+            raw.extend(tile);
+        }
+        tiles.link(viewport, 1.).unwrap();
+        for (scale, first) in [
+            (0.5_f32, [8., 0., 10., 12.]),
+            (1.25, [8., 0., 25., 12.]),
+            (2., [8., 0., 40., 12.]),
+            (-1., [0., 0., 8., 12.]),
+        ] {
+            let transform = enc(11, &[scale, 0., 0., 1.5, 8., -12.].map(f32::to_bits));
+            let pop = enc(12, &[]);
+            let mut kept = List::default();
+            kept.push(11, &transform, None, None, None, None).unwrap();
+            kept.keep(&tiles, 0, 64).unwrap();
+            kept.push(12, &pop, None, None, None, None).unwrap();
+            kept.link(viewport, 1.).unwrap();
+            let mut full = list(&concat(&[transform, raw.clone(), pop]));
+            full.link(viewport, 1.).unwrap();
+            assert_eq!(kept.items[1].world, Some(first));
+            assert_eq!(kept.items.len(), full.items.len());
+            for (a, b) in kept.items.iter().zip(&full.items) {
+                assert_eq!((a.world, a.end, a.split), (b.world, b.end, b.split));
+            }
+        }
+    }
+
+    #[test]
     fn identical_frame_returns_none() {
         let body = quad(10., 10., 11., 11., 0xff0000ff);
         assert_eq!(diff(&body, &body, 2160, 1600, 2.), Damage::None);

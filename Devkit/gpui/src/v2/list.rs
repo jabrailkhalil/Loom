@@ -53,16 +53,27 @@ struct Open {
 }
 
 fn map(m: Transform, [x, y, w, h]: Area) -> Option<Area> {
-    if w <= 0. || h <= 0. {
-        return None;
-    }
     let span = |a: f32, b: f32, origin: f32| {
         let (p, q) = (a * x, a * (x + w));
         let (r, s) = (b * y, b * (y + h));
         (p.min(q) + r.min(s) + origin, p.max(q) + r.max(s) + origin)
     };
-    let (left, right) = span(m.sx, m.kx, m.tx);
-    let (top, bottom) = span(m.ky, m.sy, m.ty);
+    let positive_scale = m.kx == 0. && m.ky == 0. && m.sx > 0. && m.sy > 0.;
+    let (left, top, right, bottom) = if positive_scale && w > 0. && h > 0. {
+        (
+            m.sx * x + m.tx,
+            m.sy * y + m.ty,
+            m.sx * (x + w) + m.tx,
+            m.sy * (y + h) + m.ty,
+        )
+    } else {
+        if w <= 0. || h <= 0. {
+            return None;
+        }
+        let (left, right) = span(m.sx, m.kx, m.tx);
+        let (top, bottom) = span(m.ky, m.sy, m.ty);
+        (left, top, right, bottom)
+    };
     [left, top, right, bottom]
         .iter()
         .all(|v| v.is_finite())
