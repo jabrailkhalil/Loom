@@ -1,4 +1,4 @@
-name: Stress checked UInt32 indexing on unaligned data
+name: Verify retained grids against rebuilding the source lists
 on:
   push:
     branches: [validation/loom-prize-probes-dec22]
@@ -8,10 +8,6 @@ jobs:
   probes:
     if: github.repository == 'jabrailkhalil/Loom'
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        version: ['6.2.3','6.3.3']
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -23,39 +19,26 @@ jobs:
           fetch-depth: 3
           ref: 52decfa2d0bfd589d6182b79cbbb689c6ea261ad
           persist-credentials: false
-      - name: Extract both implementations without edits
+      - name: Use unchanged List and frame readers with resource-free tiles
         run: |
           set -euo pipefail
           git -C candidate worktree add --detach "$PWD/original" 52f1a85c4199f37a7952f6405858ed9b689f19da
-          python3 extract.py original candidate
-          python3 probe_bytes.py
-      - name: Import Swift signing keys
-        if: success() || failure()
-        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
-      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
-        if: success() || failure()
-        with:
-          swift-version: ${{ matrix.version }}
-      - name: Compare Swift word packing with independent bytes
-        if: success() || failure()
-        run: |
-          set -euo pipefail
-          swift --version
-          function compile_probe() {
-            local dir=$1 label=$2
-            mkdir "$label"
-            swiftc -package-name Loom -O -module-name LoomWireBytes -emit-module -emit-module-path "$label/LoomWireBytes.swiftmodule" -emit-library -static "$dir/Sources/LoomWireBytes/WireBytes.swift" -o "$label/libLoomWireBytes.a"
-            swiftc -package-name Loom -O -I "$label" -L "$label" -lLoomWireBytes "$label.swift" -o "$label/probe"
-          }
-          compile_probe original base
-          for label in bytes timed full tail; do
-            swiftc -package-name Loom -strict-memory-safety -warnings-as-errors -O -I base -L base -lLoomWireBytes "$label.swift" -o "$label-probe"
-          done
-          ./bytes-probe | grep STRESS
-          for i in {1..5}; do
-            for v in base timed full tail tail full timed base; do
-              cmd="./$v-probe"
-              if [[ "$v" == base ]]; then cmd="./$v/probe"; fi
-              "$cmd" | sed "s/^/$v /"
-            done
-          done
+          diff -q original/Devkit/gpui/src/v2/frame.rs candidate/Devkit/gpui/src/v2/frame.rs
+          mkdir src
+          cp original/Devkit/gpui/src/v2/list.rs src/base.rs
+          cp candidate/Devkit/gpui/src/v2/list.rs src/head.rs
+          cp probe_grid.rs src/main.rs
+          sed -n '/^pub(super) fn word(/,/^}/p; /^pub(super) fn scalar(/,/^}/p; /^pub(super) fn floats</,/^}/p; /^pub(super) struct Record</,/^}/p' original/Devkit/gpui/src/v2/frame.rs > src/read.rs
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name = "grid-check"
+          version = "0.1.0"
+          edition = "2024"
+          publish = false
+          [dependencies]
+          anyhow = "=1.0.105"
+          tiny-skia = {package = "tiny-skia-path",version = "=0.12.0"}
+          EOF
+          cp candidate/Devkit/gpui/Cargo.lock Cargo.lock
+          rustc --version
+          cargo run --release
