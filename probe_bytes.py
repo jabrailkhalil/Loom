@@ -1,7 +1,7 @@
 from pathlib import Path
 src = Path("base.swift").read_text()
-orig = "        #if compiler(>=6.4) && _endian(little)\n        if #available(macOS 10.14.4, *) {\n            let source = Span<UInt8>(viewing: words.span.extracting(range).bytes)"
-mod = "        #if _endian(little)\n        if #available(macOS 10.14.4, *) {\n            #if compiler(>=6.4)\n            let source = Span<UInt8>(viewing: words.span.extracting(range).bytes)\n            #else\n            let source = Span<UInt8>(_bytes: words.span.extracting(range).bytes)\n            #endif"
+orig = "        #if compiler(>=6.4) && _endian(little)\n        if #available(macOS 10.14.4, *) {\n            let source = Span<UInt8>(viewing: words.span.extracting(range).bytes)\n            let start = data.count\n            data.count += source.count\n            var buffer = data.mutableSpan\n            var tail = buffer._mutatingExtracting(start...)\n            precondition(tail.count == source.count)\n            for i in 0..<source.count { tail[i] = source[i] }"
+mod = "        #if _endian(little)\n        if #available(macOS 10.14.4, *) {\n            let start = data.count\n            data.count += range.count * 4\n            var buffer = data.mutableSpan\n            var tail = buffer._mutatingExtracting(start...)\n            #if compiler(>=6.4)\n            let source = Span<UInt8>(viewing: words.span.extracting(range).bytes)\n            precondition(tail.count == source.count)\n            for i in 0..<source.count { tail[i] = source[i] }\n            #else\n            let source = words.span.extracting(range)\n            precondition(tail.count == source.count * 4)\n            for i in 0..<source.count {\n                let word = source[i]\n                let index = i &* 4\n                tail[index] = UInt8(truncatingIfNeeded: word)\n                tail[index &+ 1] = UInt8(truncatingIfNeeded: word >> 8)\n                tail[index &+ 2] = UInt8(truncatingIfNeeded: word >> 16)\n                tail[index &+ 3] = UInt8(truncatingIfNeeded: word >> 24)\n            }\n            #endif"
 assert src.count(orig) == 1
 trial = src.replace(orig,mod)
 Path("bytes.swift").write_text(trial + """
@@ -39,3 +39,5 @@ precondition(retained.allSatisfy{$0.0 == $0.1})
 print("STRESS",10000,retained.count)
 """)
 Path("timed.swift").write_text(trial)
+Path("tail.swift").write_text(trial.replace("for i in 0..<source.count {\n", "for i in 0..<(tail.count / 4) {\n"))
+Path("full.swift").write_text(trial.replace("let index = i &* 4","let index = i * 4").replace("index &+ ","index + "))

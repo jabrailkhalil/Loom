@@ -1,4 +1,4 @@
-name: Check the lifetime and bounds of Swift byte spans
+name: Stress checked UInt32 indexing on unaligned data
 on:
   push:
     branches: [validation/loom-prize-probes-dec22]
@@ -48,12 +48,12 @@ jobs:
             swiftc -package-name Loom -O -I "$label" -L "$label" -lLoomWireBytes "$label.swift" -o "$label/probe"
           }
           compile_probe original base
-          for label in bytes timed; do
+          for label in bytes timed full tail; do
             swiftc -package-name Loom -strict-memory-safety -warnings-as-errors -O -I base -L base -lLoomWireBytes "$label.swift" -o "$label-probe"
           done
           ./bytes-probe | grep STRESS
           for i in {1..5}; do
-            for v in base timed timed base; do
+            for v in base timed full tail tail full timed base; do
               cmd="./$v-probe"
               if [[ "$v" == base ]]; then cmd="./$v/probe"; fi
               "$cmd" | sed "s/^/$v /"
