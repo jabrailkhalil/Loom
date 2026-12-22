@@ -1,0 +1,55 @@
+name: Compare frame assembly and transformed bounds
+on:
+  push:
+    branches: [validation/loom-prize-probes-dec22]
+permissions:
+  contents: read
+jobs:
+  probes:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: candidate
+          fetch-depth: 3
+          ref: 52decfa2d0bfd589d6182b79cbbb689c6ea261ad
+          persist-credentials: false
+      - name: Extract both implementations without edits
+        run: |
+          set -euo pipefail
+          git -C candidate worktree add --detach "$PWD/original" 52f1a85c4199f37a7952f6405858ed9b689f19da
+          python3 extract.py original candidate
+      - name: Compare mapped bounds and measure both paths
+        run: |
+          set -euo pipefail
+          rustc --version
+          rustc --edition 2024 -O compare.rs
+          ./compare
+      - name: Import Swift signing keys
+        if: success() || failure()
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: success() || failure()
+        with:
+          swift-version: '6.2.3'
+      - name: Compare Swift word packing with independent bytes
+        if: success() || failure()
+        run: |
+          set -euo pipefail
+          swift --version
+          function compile_probe() {
+            local dir=$1 label=$2
+            mkdir "$label"
+            swiftc -package-name Loom -O -module-name LoomWireBytes -emit-module -emit-module-path "$label/LoomWireBytes.swiftmodule" -emit-library -static "$dir/Sources/LoomWireBytes/WireBytes.swift" -o "$label/libLoomWireBytes.a"
+            swiftc -package-name Loom -O -I "$label" -L "$label" -lLoomWireBytes "$label.swift" -o "$label/probe"
+          }
+          compile_probe original base
+          compile_probe candidate head
+          for v in base head head base base head head base base head head base; do
+            "$v/probe" | sed "s/^/$v /"
+          done
