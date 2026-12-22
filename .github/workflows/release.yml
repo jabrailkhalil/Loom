@@ -1,28 +1,34 @@
-name: Loom six-scene Release baseline
+name: Loom GPUI frame packing and retained grid validation
 on:
   push:
     branches: [validation/loom-prize-dec22]
 permissions:
   contents: read
 jobs:
-  baseline:
+  candidate:
     if: github.repository == 'jabrailkhalil/Loom'
     runs-on: macos-15
-    timeout-minutes: 55
+    timeout-minutes: 110
     env:
       LOOM_BENCH: '1'
+      CANDIDATE: 52decfa2d0bfd589d6182b79cbbb689c6ea261ad
       BASE: 52f1a85c4199f37a7952f6405858ed9b689f19da
       SCENES: chat-fling-live,sticker-grid-fling,chat-stream-burst,search-typing,media-grid-fling,media-grid-zoom
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: TelegramMessenger/Loom
-          ref: ${{ env.BASE }}
+          fetch-depth: 3
+          ref: ${{ env.CANDIDATE }}
           persist-credentials: false
       - name: Record CPU, Metal device and build configuration
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$BASE"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD~2)" = "$BASE"
+          git diff --check "$BASE" HEAD
+          git diff "$BASE" HEAD | bash scripts/unsafe-diff.sh -
+          git diff --exit-code "$BASE" HEAD -- Benchmarks tools/arena Sources/LoomBenchSupport
+          git worktree add --detach "$RUNNER_TEMP/original" "$BASE"
           if test -d /Applications/Xcode_26.2.app; then
             export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer
             echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
@@ -33,7 +39,8 @@ jobs:
           swift -e 'import Metal; print("Device", MTLCreateSystemDefaultDevice()!.name)'
           sysctl -n machdep.cpu.brand_string
           cargo --version
-      - name: Build GPUI and the unmodified benchmark in Release
+      - name: Build the GPUI candidate and shared Release benchmark
+        id: build
         run: |
           set -euo pipefail
           bash Devkit/gpui/build.sh > "$RUNNER_TEMP/rust.log" 2>&1 || { tail -50 "$RUNNER_TEMP/rust.log"; exit 1; }
@@ -58,9 +65,34 @@ jobs:
           PY
           done
           git diff --exit-code -- tools/arena Benchmarks/LoomLayoutBench Sources
+      - name: Run Metal tests on the candidate
+        if: always() && steps.build.outcome == 'success'
+        working-directory: Devkit/gpui
+        run: |
+          set -euo pipefail
+          cargo test --release --locked --lib > "$RUNNER_TEMP/cargo-test.log" 2>&1 || { tail -72 "$RUNNER_TEMP/cargo-test.log"; exit 1; }
+          grep -E 'kept_tiles_follow_the_new_zoom_and_scroll|test result:' "$RUNNER_TEMP/cargo-test.log"
+          grep -q 'kept_tiles_follow_the_new_zoom_and_scroll .* ok' "$RUNNER_TEMP/cargo-test.log"
+      - name: Run mirror tests
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          export LOOM_GPUI_BUNDLE="$PWD/Devkit/gpui/target/LoomGPUI.bundle"
+          swift test --filter 'GPUIMirror|GPUIHost|GPUIPixel|GPUIFlatScene' > "$RUNNER_TEMP/mirror.log" 2>&1 || { grep -E ': error: |failed ' "$RUNNER_TEMP/mirror.log" | tail -28; tail -12 "$RUNNER_TEMP/mirror.log"; exit 1; }
+          grep -E 'testEncoderPreservesWordsAroundUnalignedPixelsAcrossFrames|Executed [0-9]+ tests' "$RUNNER_TEMP/mirror.log"
+          grep -q 'testEncoderPreservesWordsAroundUnalignedPixelsAcrossFrames.*passed' "$RUNNER_TEMP/mirror.log"
+      - name: Build original and run the paired GPUI duel on this Mac
+        if: always() && steps.build.outcome == 'success'
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/original" && bash Devkit/gpui/build.sh) > "$RUNNER_TEMP/base-rust.log" 2>&1 || { tail -50 "$RUNNER_TEMP/base-rust.log"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/reports"
+          tools/arena/arena duel --base "$RUNNER_TEMP/original" --backend gpui --runs 5 --quiet --wait 10 --json "$RUNNER_TEMP/reports/duel.json" --keep "$RUNNER_TEMP/duel" chat-fling-live sticker-grid-fling chat-stream-burst search-typing media-grid-fling media-grid-zoom
+          cp "$RUNNER_TEMP/duel"/{base,head}.json "$RUNNER_TEMP/reports/"
+          git diff --exit-code -- tools/arena Benchmarks/LoomLayoutBench Sources
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: six-scenes-base
+          name: six-scenes-candidate
           path: ${{ runner.temp }}/reports/*.json
           if-no-files-found: warn
