@@ -154,8 +154,8 @@ public enum LoomWireBytes {
     }
 
     @inlinable
-    package static func appendWords<Element, Word: FixedWidthInteger & UnsignedInteger>(
-        _ values: some Collection<Element>, to data: inout Data, convert: (Element) -> Word
+    static func appendWords<Element, Word: FixedWidthInteger & UnsignedInteger>(
+        _ values: [Element], to data: inout Data, convert: (Element) -> Word
     ) {
         guard !values.isEmpty else { return }
         if #available(macOS 10.14.4, *) {

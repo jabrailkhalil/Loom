@@ -580,19 +580,32 @@ private struct GPUIDisplayListWriter {
     mutating func end() { record(.end) }
 
     func appendBytes(_ range: Range<Int>, to data: inout Data) {
-        #if compiler(>=6.4) && _endian(little)
+        #if _endian(little)
         if #available(macOS 10.14.4, *) {
-            let source = Span<UInt8>(viewing: words.span.extracting(range).bytes)
             let start = data.count
-            data.count += source.count
+            data.count += range.count * 4
             var buffer = data.mutableSpan
             var tail = buffer._mutatingExtracting(start...)
+            #if compiler(>=6.4)
+            let source = Span<UInt8>(viewing: words.span.extracting(range).bytes)
             precondition(tail.count == source.count)
             for i in 0..<source.count { tail[i] = source[i] }
+            #else
+            let source = words.span.extracting(range)
+            precondition(tail.count == source.count * 4)
+            for i in 0..<source.count {
+                let word = source[i]
+                let index = i &* 4
+                tail[index] = UInt8(truncatingIfNeeded: word)
+                tail[index &+ 1] = UInt8(truncatingIfNeeded: word >> 8)
+                tail[index &+ 2] = UInt8(truncatingIfNeeded: word >> 16)
+                tail[index &+ 3] = UInt8(truncatingIfNeeded: word >> 24)
+            }
+            #endif
             return
         }
         #endif
-        LoomWireBytes.appendWords(words[range], to: &data) { $0 }
+        LoomWireBytes.appendWords(Array(words[range]), to: &data)
     }
 }
 #endif
