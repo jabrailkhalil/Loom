@@ -592,7 +592,7 @@ private struct GPUIDisplayListWriter {
             return
         }
         #endif
-        LoomWireBytes.appendWords(Array(words[range]), to: &data)
+        LoomWireBytes.appendWords(words[range], to: &data) { $0 }
     }
 }
 #endif

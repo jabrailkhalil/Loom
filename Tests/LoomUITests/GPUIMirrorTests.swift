@@ -1536,6 +1536,29 @@ final class GPUIMirrorTests: XCTestCase {
         }
     }
 
+    func testEncoderPreservesWordsAroundUnalignedPixelsAcrossFrames() {
+        let encoder = GPUIDisplayEncoder()
+        let image = GPUIResource(handle: 0x0123456789abcdef, generation: 0xffeeddccbbaa9988)
+        let pixels = Data([1, 2, 3, 4, 0xee])
+        encoder.begin(sequence: 7, time: 1)
+        encoder.register(GPUIImageUpload(resource: image, width: 1, height: 1, bytesPerRow: 5, bgra: pixels))
+        encoder.release(image: image)
+        encoder.end()
+        let frame = encoder.take()
+        encoder.begin(sequence: 8, time: 0)
+        encoder.end()
+
+        func bytes(_ words: [UInt32]) -> Data {
+            Data(words.flatMap { word in (0 ..< 4).map { UInt8(truncatingIfNeeded: word >> (8 * $0)) } })
+        }
+        let id: [UInt32] = [0x89abcdef, 0x01234567, 0xbbaa9988, 0xffeeddcc]
+        var expected = bytes([1, 32, 2, 2, 7, 0, 0, 0x3ff00000, 13, 41] + id + [1, 1, 5])
+        expected.append(pixels)
+        expected.append(bytes([14, 24] + id + [2, 8]))
+        XCTAssertEqual(encoder.take(), bytes([1, 32, 2, 2, 8, 0, 0, 0, 2, 8]))
+        XCTAssertEqual(frame, expected)
+    }
+
     func testLargeFramesShareAFewBufferSizes() {
         for count in [0, 1, 4096, 1 << 17] { XCTAssertEqual(GPUIDisplayEncoder.reusableCapacity(count), count) }
         let sizes = stride(from: 8 << 20, through: 16 << 20, by: 4096).map { count -> Int in
