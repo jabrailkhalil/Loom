@@ -1,0 +1,69 @@
+name: LoomDesktop wrapped field regression
+
+on:
+  push:
+    branches: [validation/masked-field-edges-c17767d]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: windows-latest
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      MSYS2_ARG_CONV_EXCL: '/STACK:'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c17767d90874da8db041a37d3e6652b854c89212
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check scope and start with the original implementation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 'c17767d90874da8db041a37d3e6652b854c89212'
+          test "$(git rev-parse HEAD^)" = '711bdebfcb9ba260d0c84a066c5184ba3d5b3bb9'
+          git diff --check HEAD^ HEAD
+          git diff HEAD^ HEAD | bash scripts/unsafe-diff.sh -
+          test "$(git diff --name-only HEAD^ HEAD | wc -l)" -eq 2
+          git restore --source=HEAD^ --worktree -- Devkit/desktop/Sources/LoomDesktop/Field.swift
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Build the capture bridge
+        working-directory: Devkit/gpui
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          cargo rustc --locked --lib --crate-type cdylib --features capture
+          cp target/debug/loom_gpui.dll.lib target/debug/loom_gpui.lib
+          echo "LOOM_HOST_LIBRARY=$(cygpath -m "$PWD/target/debug")" >> "$GITHUB_ENV"
+          cygpath -w "$PWD/target/debug" >> "$GITHUB_PATH"
+      - name: Check both line edges fail on the original code
+        working-directory: Devkit/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          swift test --filter FieldTests.testWrappedFieldEdgesUseOriginalTextOffsets 2>&1 | tee ../../before.log || status=$?
+          test "$status" = 1
+          grep -E 'testWrappedFieldEdgesUseOriginalTextOffsets.*XCTAssertEqual failed' ../../before.log
+          grep -E 'Executed 1 test, with 2 failures \(0 unexpected\)' ../../before.log
+      - name: Verify the candidate and the full desktop suite
+        if: success() || failure()
+        working-directory: Devkit/desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${LOOM_HOST_LIBRARY:-}"
+          git restore --source=HEAD --worktree -- Sources/LoomDesktop/Field.swift
+          git diff --exit-code
+          swift test 2>&1 | tee ../../after.log
+          grep -E 'testWrappedFieldEdgesUseOriginalTextOffsets.*passed' ../../after.log
