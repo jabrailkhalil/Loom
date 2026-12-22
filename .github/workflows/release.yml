@@ -1,0 +1,66 @@
+name: Loom six-scene Release baseline
+on:
+  push:
+    branches: [validation/loom-prize-dec22]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: macos-15
+    timeout-minutes: 55
+    env:
+      LOOM_BENCH: '1'
+      BASE: 52f1a85c4199f37a7952f6405858ed9b689f19da
+      SCENES: chat-fling-live,sticker-grid-fling,chat-stream-burst,search-typing,media-grid-fling,media-grid-zoom
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+      - name: Record CPU, Metal device and build configuration
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$BASE"
+          if test -d /Applications/Xcode_26.2.app; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+          swift --version
+          swift -e 'import Metal; print("Device", MTLCreateSystemDefaultDevice()!.name)'
+          sysctl -n machdep.cpu.brand_string
+          cargo --version
+      - name: Build GPUI and the unmodified benchmark in Release
+        run: |
+          set -euo pipefail
+          bash Devkit/gpui/build.sh > "$RUNNER_TEMP/rust.log" 2>&1 || { tail -50 "$RUNNER_TEMP/rust.log"; exit 1; }
+          swift build -c release --scratch-path .build/bench --product LoomLayoutBench > "$RUNNER_TEMP/build.log" 2>&1 || { tail -80 "$RUNNER_TEMP/build.log"; exit 1; }
+          echo "BENCH=$(swift build -c release --scratch-path .build/bench --product LoomLayoutBench --show-bin-path)/LoomLayoutBench" >> "$GITHUB_ENV"
+      - name: Compare both backends with the same executable
+        run: |
+          set -euo pipefail
+          shasum -a 256 "$BENCH"
+          mkdir -p "$RUNNER_TEMP/reports"
+          export LOOM_GPUI_BUNDLE="$PWD/Devkit/gpui/target/LoomGPUI.bundle"
+          for engine in ca gpui; do
+            uptime
+            LOOM_BACKEND="$engine" "$BENCH" --scenario "$SCENES" --backend "$engine" --runs 5 --json "$RUNNER_TEMP/reports/$engine.json"
+            python3 - "$RUNNER_TEMP/reports/$engine.json" <<'PY'
+          import json, os, statistics, sys
+          scenes = json.load(open(sys.argv[1]))['scenarios']
+          for name in os.environ['SCENES'].split(','):
+              r = scenes[name]
+              assert len(r['perRun']) == 5
+              print('MEASURE',name, [statistics.median(v[k] for v in r['perRun']) for k in ('frameMs','megaInstructions','peakMegabytes')], r['frameMs']['p99'])
+          PY
+          done
+          git diff --exit-code -- tools/arena Benchmarks/LoomLayoutBench Sources
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: six-scenes-base
+          path: ${{ runner.temp }}/reports/*.json
+          if-no-files-found: warn
