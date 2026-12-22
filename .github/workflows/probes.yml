@@ -1,4 +1,4 @@
-name: Compare frame assembly and transformed bounds
+name: Compare whole frames, slices and fixed-size words
 on:
   push:
     branches: [validation/loom-prize-probes-dec22]
@@ -24,12 +24,7 @@ jobs:
           set -euo pipefail
           git -C candidate worktree add --detach "$PWD/original" 52f1a85c4199f37a7952f6405858ed9b689f19da
           python3 extract.py original candidate
-      - name: Compare mapped bounds and measure both paths
-        run: |
-          set -euo pipefail
-          rustc --version
-          rustc --edition 2024 -O compare.rs
-          ./compare
+          python3 variants.py
       - name: Import Swift signing keys
         if: success() || failure()
         run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
@@ -50,6 +45,13 @@ jobs:
           }
           compile_probe original base
           compile_probe candidate head
-          for v in base head head base base head head base base head head base; do
-            "$v/probe" | sed "s/^/$v /"
+          for label in span slice fixed; do
+            swiftc -package-name Loom -O -I base -L base -lLoomWireBytes "$label.swift" -o "$label-probe"
+          done
+          for i in {1..5}; do
+            for v in base head span slice fixed fixed slice span head base; do
+              cmd="./$v-probe"
+              if [[ "$v" == base || "$v" == head ]]; then cmd="./$v/probe"; fi
+              "$cmd" | sed "s/^/$v /"
+            done
           done
