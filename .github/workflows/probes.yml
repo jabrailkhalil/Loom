@@ -1,4 +1,4 @@
-name: Verify retained grids against rebuilding the source lists
+name: Compare linked tile geometry on arm64 and x86_64
 on:
   push:
     branches: [validation/loom-prize-probes-dec22]
@@ -7,7 +7,11 @@ permissions:
 jobs:
   probes:
     if: github.repository == 'jabrailkhalil/Loom'
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -41,4 +45,8 @@ jobs:
           EOF
           cp candidate/Devkit/gpui/Cargo.lock Cargo.lock
           rustc --version
-          cargo run --release
+          python3 grid_compare.py
+          for variant in original forced split hinted early cached; do
+            cp "src/$variant.rs" src/head.rs
+            cargo run --release | sed "s/^/$variant /"
+          done
