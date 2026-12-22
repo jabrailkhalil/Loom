@@ -52,6 +52,7 @@ struct Open {
     bounds: Option<Area>,
 }
 
+#[inline(always)]
 fn map(m: Transform, [x, y, w, h]: Area) -> Option<Area> {
     let span = |a: f32, b: f32, origin: f32| {
         let (p, q) = (a * x, a * (x + w));
@@ -313,9 +314,8 @@ impl List {
             item.end = n;
             item.world = item
                 .local
-                .and_then(|area| map(m, area))
                 .zip(space.clip)
-                .and_then(|(a, b)| intersection(a, b));
+                .and_then(|(area, clip)| intersection(map(m, area)?, clip));
             if let Some(parent) = stack.last_mut() {
                 parent.bounds = union(parent.bounds, item.world);
             }
