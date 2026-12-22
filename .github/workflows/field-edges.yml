@@ -1,4 +1,4 @@
-name: LoomDesktop wrapped field regression
+name: Loom portable baseline for wrapped field checks
 
 on:
   push:
@@ -8,62 +8,28 @@ permissions:
   contents: read
 
 jobs:
-  desktop:
+  baseline:
     if: github.repository == 'jabrailkhalil/Loom'
-    runs-on: windows-latest
-    timeout-minutes: 55
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-      MSYS2_ARG_CONV_EXCL: '/STACK:'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 95fc87248bd5c4d78a3f5b4900d3186541c0449f
-          fetch-depth: 3
+          ref: 9feb91cff946ede632dd93f7dd186889759f2d75
           persist-credentials: false
-      - name: Check scope and start with the original implementation
-        shell: bash
+      - name: Check the unmodified base
         run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = '95fc87248bd5c4d78a3f5b4900d3186541c0449f'
-          test "$(git rev-parse HEAD^^2)" = '9feb91cff946ede632dd93f7dd186889759f2d75'
-          git diff --check HEAD^^2 HEAD
-          git diff HEAD^^2 HEAD | bash scripts/unsafe-diff.sh -
-          test "$(git diff --name-only HEAD^^2 HEAD | wc -l)" -eq 2
-          git restore --source=HEAD^^2 --worktree -- Devkit/desktop/Sources/LoomDesktop/Field.swift
-      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+          test "$(git rev-parse HEAD)" = '9feb91cff946ede632dd93f7dd186889759f2d75'
+          test -z "$(git status --porcelain)"
+      - name: Import Swift signing keys for Swiftly
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
         with:
-          swift-version: swift-6.2.3-release
-          swift-build: 6.2.3-RELEASE
-      - name: Build the capture bridge
-        working-directory: Devkit/gpui
+          swift-version: '6.2.3'
+      - name: Run both failing portable tests on the unchanged base
         shell: bash
         run: |
           set -euo pipefail
           swift --version
-          cargo rustc --locked --lib --crate-type cdylib --features capture
-          cp target/debug/loom_gpui.dll.lib target/debug/loom_gpui.lib
-          echo "LOOM_HOST_LIBRARY=$(cygpath -m "$PWD/target/debug")" >> "$GITHUB_ENV"
-          cygpath -w "$PWD/target/debug" >> "$GITHUB_PATH"
-      - name: Check both line edges fail on the original code
-        working-directory: Devkit/desktop
-        shell: bash
-        run: |
-          set -euo pipefail
-          status=0
-          swift test --filter FieldTests.testWrappedFieldEdgesUseOriginalTextOffsets 2>&1 | tee ../../before.log || status=$?
-          test "$status" = 1
-          grep -E 'testWrappedFieldEdgesUseOriginalTextOffsets.*XCTAssertEqual failed' ../../before.log
-          grep -E 'Executed 1 test, with 2 failures \(0 unexpected\)' ../../before.log
-      - name: Verify the candidate and the full desktop suite
-        if: success() || failure()
-        working-directory: Devkit/desktop
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -n "${LOOM_HOST_LIBRARY:-}"
-          git restore --source=HEAD --worktree -- Sources/LoomDesktop/Field.swift
-          git diff --exit-code
-          swift test 2>&1 | tee ../../after.log
-          grep -E 'testWrappedFieldEdgesUseOriginalTextOffsets.*passed' ../../after.log
+          swift test --filter 'LoomRegexTests.testExtractionFindsEveryMatchThatFitsTheDocumentedLimits|PluginSecurityTests.testRegexWorkBudgetNeverReturnsACutOffMatch'
