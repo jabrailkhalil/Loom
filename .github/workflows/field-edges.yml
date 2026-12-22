@@ -19,19 +19,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c17767d90874da8db041a37d3e6652b854c89212
-          fetch-depth: 2
+          ref: 95fc87248bd5c4d78a3f5b4900d3186541c0449f
+          fetch-depth: 3
           persist-credentials: false
       - name: Check scope and start with the original implementation
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = 'c17767d90874da8db041a37d3e6652b854c89212'
-          test "$(git rev-parse HEAD^)" = '711bdebfcb9ba260d0c84a066c5184ba3d5b3bb9'
-          git diff --check HEAD^ HEAD
-          git diff HEAD^ HEAD | bash scripts/unsafe-diff.sh -
-          test "$(git diff --name-only HEAD^ HEAD | wc -l)" -eq 2
-          git restore --source=HEAD^ --worktree -- Devkit/desktop/Sources/LoomDesktop/Field.swift
+          test "$(git rev-parse HEAD)" = '95fc87248bd5c4d78a3f5b4900d3186541c0449f'
+          test "$(git rev-parse HEAD^^2)" = '9feb91cff946ede632dd93f7dd186889759f2d75'
+          git diff --check HEAD^^2 HEAD
+          git diff HEAD^^2 HEAD | bash scripts/unsafe-diff.sh -
+          test "$(git diff --name-only HEAD^^2 HEAD | wc -l)" -eq 2
+          git restore --source=HEAD^^2 --worktree -- Devkit/desktop/Sources/LoomDesktop/Field.swift
       - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
         with:
           swift-version: swift-6.2.3-release
