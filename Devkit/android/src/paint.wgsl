@@ -10,18 +10,46 @@ struct Item {
 }
 
 struct Output {
-    @location(0) rect: vec4f,
+    @location(0) @interpolate(flat) rect: vec4f,
     @location(1) clip: vec4f,
     @location(2) fill: vec4f,
     @location(3) end: vec4f,
     @location(4) radii: vec4f,
     @location(5) border: vec4f,
-    @location(6) style: vec4f,
-    @location(7) screen: vec4f,
+    @location(6) @interpolate(flat) style: vec4f,
+    @location(7) @interpolate(flat) screen: vec4f,
     @builtin(position) pos: vec4f,
 }
 
 @group(0) @binding(0) var atlas: texture_2d<f32>;
+@group(0) @binding(1) var stops: texture_2d<u32>;
+
+fn stopAt(index: u32) -> vec2u {
+    let width = textureDimensions(stops).x;
+    return textureLoad(stops, vec2u(index % width, index / width), 0).xy;
+}
+
+fn gradient(v: Output, t: f32) -> vec4f {
+    let count = u32(v.screen.w);
+    if count == 0u { return mix(v.fill, v.end, t); }
+    let base = u32(v.style.w);
+    var low = 0u;
+    var span = count;
+    while span > 0u {
+        let nextSpan = span / 2u;
+        let probe = low + span - nextSpan;
+        let at = bitcast<f32>(stopAt(base + probe - 1u).x);
+        low = select(low, probe, at <= t);
+        span = nextSpan;
+    }
+    if low == 0u { return v.fill; }
+    if low == count { return v.end; }
+    let left = stopAt(base + low - 1u);
+    let right = stopAt(base + low);
+    let start = bitcast<f32>(left.x);
+    let position = (t - start) / (bitcast<f32>(right.x) - start);
+    return mix(unpack4x8unorm(left.y).wzyx, unpack4x8unorm(right.y).wzyx, position);
+}
 
 @vertex fn vertex(v: Item, @builtin(vertex_index) id: u32) -> Output {
     var out = Output(v.rect,v.clip,v.fill,v.end,v.radii,v.border,v.style,v.screen,vec4f(0));
@@ -44,8 +72,11 @@ struct Output {
     let r = min(select(radii.x,radii.y,d.x > 0.0), min(halfSize.x,halfSize.y));
     let q = abs(d) - halfSize + r;
     let dist = length(max(q,vec2f(0))) + min(max(q.x,q.y),0.0) - r;
-    let t = clamp(dot(d / v.rect.zw, v.style.yz) + 0.5, 0.0, 1.0);
-    var color = mix(v.fill,v.end,t);
+    let span = dot(abs(v.style.yz), v.rect.zw);
+    var color = v.fill;
+    if span > 0.0 {
+        color = gradient(v, saturate(dot(d, v.style.yz) / span + 0.5));
+    }
     if v.style.x > 0.0 { color = mix(color,v.border,clamp(dist + v.style.x + 0.5,0.0,1.0)); }
     return vec4f(color.rgb,color.a * clamp(0.5 - dist,0.0,1.0));
 }

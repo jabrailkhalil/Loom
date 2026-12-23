@@ -3,6 +3,8 @@ use std::cell::RefCell;
 use tiny_skia::{FillRule, LineCap, LineJoin, Mask, PathBuilder, Stroke, StrokeDash, Transform};
 
 const TILE: usize = 64;
+pub const STOP_WIDTH: usize = 256;
+const MAX_STOP_ROWS: usize = 1024;
 
 type Rect = [f32; 4];
 
@@ -13,8 +15,10 @@ pub struct Stage {
     clips: Vec<Rect>,
     path: PathBuilder,
     dash: Vec<f32>,
-    stops: Vec<u32>,
-    angle: f32,
+    stops: Vec<(f32, u32)>,
+    stop_table: Vec<[u32; 2]>,
+    stop_count: usize,
+    direction: [f32; 2],
     items: Vec<InstanceData>,
     atlas: Vec<u8>,
     cursor: [usize; 3],
@@ -60,9 +64,30 @@ impl Stage {
         self.items.clear();
         self.cursor = [0; 3];
         self.stops.clear();
+        self.stop_table.clear();
+        self.stop_count = 0;
     }
     pub fn draw(&self, gpu: &mut Gpu) -> Option<DrawTiming> {
-        gpu.draw(self.size, &self.items, &self.atlas[..self.cursor[2] * SIDE])
+        gpu.draw(self.size, &self.items, &self.atlas[..self.cursor[2] * SIDE], &self.stop_table)
+    }
+    fn store_stops(&mut self) -> (f32, f32) {
+        let count = self.stops.len();
+        if count < 2 || (count == 2 && self.stops[0].0 == 0. && self.stops[1].0 == 1.) {
+            return (0., 0.);
+        }
+        let start = self.stop_count;
+        let end = start + count;
+        if end > STOP_WIDTH * MAX_STOP_ROWS {
+            return (0., 0.);
+        }
+        if end > self.stop_table.len() {
+            self.stop_table.resize(end.next_multiple_of(STOP_WIDTH), [0; 2]);
+        }
+        for (slot, &(at, color)) in self.stop_table[start..end].iter_mut().zip(&self.stops) {
+            *slot = [at.to_bits(), color];
+        }
+        self.stop_count = end;
+        (start as f32, count as f32)
     }
     fn clip(&self) -> Rect {
         *self.clips.last().unwrap()
@@ -111,7 +136,7 @@ impl Stage {
         ]);
     }
     fn raster(&mut self, color: u32, rule: FillRule, stroke: Option<Stroke>) {
-        let ink = rgba(self.stops.first().copied().unwrap_or(color));
+        let ink = rgba(self.stops.first().map_or(color, |stop| stop.1));
         self.stops.clear();
         let Some(mut path) = self.path.clone().finish() else {
             return;
@@ -215,13 +240,28 @@ mod culling_tests {
 #[unsafe(no_mangle)]
 pub extern "C" fn loom_gradient(angle: f32) {
     stage(|s| {
-        s.angle = angle.to_radians();
+        s.direction = match angle.rem_euclid(360.) {
+            90. => [1., 0.],
+            180. => [0., 1.],
+            270. => [-1., 0.],
+            a if a.is_finite() && a != 0. => {
+                let (sin, cos) = a.to_radians().sin_cos();
+                [sin, -cos]
+            }
+            _ => [0., -1.],
+        };
         s.stops.clear()
     });
 }
 #[unsafe(no_mangle)]
-pub extern "C" fn loom_gradient_stop(_: f32, color: u32) {
-    stage(|s| s.stops.push(color));
+pub extern "C" fn loom_gradient_stop(at: f32, color: u32) {
+    stage(|s| {
+        if s.stops.len() < STOP_WIDTH {
+            let at = if at.is_finite() { at.clamp(-1e6, 1e6) } else { 0. };
+            let at = s.stops.last().map_or(at, |last| at.max(last.0));
+            s.stops.push((at, color));
+        }
+    });
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn loom_quad(
@@ -238,13 +278,15 @@ pub extern "C" fn loom_quad(
     edge: u32,
 ) {
     stage(|s| {
-        let first = rgba(s.stops.first().copied().unwrap_or(color));
-        let last = rgba(s.stops.last().copied().unwrap_or(color));
+        let first = rgba(s.stops.first().map_or(color, |stop| stop.1));
+        let last = rgba(s.stops.last().map_or(color, |stop| stop.1));
+        let [dx, dy] = if s.stops.len() > 1 { s.direction } else { [0.; 2] };
+        let (offset, count) = s.store_stops();
         s.stops.clear();
         let k = s.scale;
         let rect = [x, y, w, h].map(|a| a * k);
         let radii = [tl, tr, br, bl].map(|a| a * k);
-        let style = [border * k, s.angle.sin(), -s.angle.cos(), 0.];
+        let style = [border * k, dx, dy, offset];
         s.items.push([
             rect,
             s.clip(),
@@ -253,7 +295,7 @@ pub extern "C" fn loom_quad(
             radii,
             rgba(edge),
             style,
-            s.screen(-1., 0.),
+            s.screen(-1., count),
         ]);
     });
 }
@@ -330,5 +372,102 @@ mod dash_tests {
         loom_path_stroke(0xff, 4., 0, 0);
         let row = stage(|s| [5, 15, 25].map(|x| s.atlas[SIDE + x]));
         assert_eq!(row, [255, 0, 255]);
+    }
+}
+
+#[cfg(test)]
+mod gradient_tests {
+    use super::*;
+
+    fn quad() {
+        loom_quad(0., 0., 30., 10., 0., 0., 0., 0., 0x112233ff, 0., 0);
+    }
+
+    #[test]
+    fn hue_stops_survive_identical_endpoints_and_do_not_leak_into_the_next_quad() {
+        stage(|s| s.begin([30, 10], 1.));
+        loom_gradient(90.);
+        loom_gradient_stop(0., 0xff0000ff);
+        loom_gradient_stop(0.25, 0x00ff0080);
+        loom_gradient_stop(1., 0xff0000ff);
+        quad();
+        quad();
+        stage(|s| {
+            assert_eq!(s.stop_count, 3);
+            assert_eq!(s.stop_table[1], [0.25f32.to_bits(), 0x00ff0080]);
+            assert_eq!(s.items[0][7][3], 3.);
+            assert_eq!(s.items[1][7][3], 0.);
+            assert_eq!(s.items[1][2], rgba(0x112233ff));
+        });
+    }
+
+    #[test]
+    fn positioned_stops_can_cross_rows_and_preserve_hard_edges() {
+        stage(|s| s.begin([30, 10], 1.));
+        loom_gradient(90.);
+        for i in 0..STOP_WIDTH - 1 {
+            loom_gradient_stop(i as f32 / STOP_WIDTH as f32, 0x112233ff);
+        }
+        quad();
+        loom_gradient(135.);
+        for (i, at) in [-0.5, 0.3, 0.1, 1.5].into_iter().enumerate() {
+            loom_gradient_stop(at, i as u32);
+        }
+        quad();
+        stage(|s| {
+            assert_eq!(s.items[1][6][3], (STOP_WIDTH - 1) as f32);
+            assert_eq!(s.items[1][7][3], 4.);
+            assert_eq!(s.stop_table.len(), STOP_WIDTH * 2);
+            for (i, at) in [-0.5f32, 0.3, 0.3, 1.5].into_iter().enumerate() {
+                assert_eq!(s.stop_table[STOP_WIDTH - 1 + i], [at.to_bits(), i as u32]);
+            }
+        });
+    }
+
+    #[test]
+    fn ordinary_endpoint_gradients_need_no_table_but_shifted_pairs_do() {
+        stage(|s| s.begin([30, 10], 1.));
+        for (start, end) in [(0., 1.), (0.25, 0.75)] {
+            loom_gradient(90.);
+            loom_gradient_stop(start, 0x000000ff);
+            loom_gradient_stop(end, 0xffffffff);
+            quad();
+        }
+        stage(|s| {
+            assert_eq!(s.items[0][7][3], 0.);
+            assert_eq!(s.items[1][7][3], 2.);
+            assert_eq!(s.stop_count, 2);
+            s.begin([30, 10], 1.);
+            assert!(s.stop_table.is_empty());
+            assert_eq!(s.stop_count, 0);
+        });
+    }
+
+    #[test]
+    fn an_overflowing_gradient_falls_back_without_consuming_the_remaining_slots() {
+        let limit = STOP_WIDTH * MAX_STOP_ROWS;
+        stage(|s| {
+            s.begin([30, 10], 1.);
+            s.stop_table.resize(limit, [0; 2]);
+            s.stop_count = limit - 2;
+        });
+        loom_gradient(90.);
+        loom_gradient_stop(0., 0xff0000ff);
+        loom_gradient_stop(0.5, 0x00ff00ff);
+        loom_gradient_stop(1., 0x0000ffff);
+        quad();
+        loom_gradient(-90.);
+        loom_gradient_stop(0.1, 0xffffffff);
+        loom_gradient_stop(0.9, 0x112233ff);
+        quad();
+        stage(|s| {
+            assert_eq!(s.items[0][7][3], 0.);
+            assert_eq!(s.items[0][2], rgba(0xff0000ff));
+            assert_eq!(s.items[0][3], rgba(0x0000ffff));
+            assert_eq!(s.items[1][6], [0., -1., 0., (limit - 2) as f32]);
+            assert_eq!(s.items[1][7][3], 2.);
+            assert_eq!(s.stop_count, limit);
+            assert_eq!(s.stop_table[limit - 1], [0.9f32.to_bits(), 0x112233ff]);
+        });
     }
 }

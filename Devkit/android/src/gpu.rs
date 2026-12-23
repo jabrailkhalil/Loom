@@ -1,3 +1,4 @@
+use crate::stage::STOP_WIDTH;
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
@@ -32,10 +33,44 @@ pub struct Gpu {
     queue: Queue,
     pipeline: RenderPipeline,
     atlas: Texture,
+    stops: Texture,
     group: BindGroup,
     config: SurfaceConfiguration,
     vertices: Buffer,
     vertex_capacity: usize,
+}
+
+fn stop_resources(device: &Device, pipeline: &RenderPipeline, atlas: &Texture, rows: u32) -> (Texture, BindGroup) {
+    let stops = device.create_texture(&TextureDescriptor {
+        label: Some("Gradient stops"),
+        size: Extent3d {
+            width: STOP_WIDTH as u32,
+            height: rows,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Rg32Uint,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let group = device.create_bind_group(&BindGroupDescriptor {
+        label: None,
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::TextureView(&atlas.create_view(&Default::default())),
+            },
+            BindGroupEntry {
+                binding: 1,
+                resource: BindingResource::TextureView(&stops.create_view(&Default::default())),
+            },
+        ],
+    });
+    (stops, group)
 }
 
 impl Gpu {
@@ -123,14 +158,7 @@ impl Gpu {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let group = device.create_bind_group(&BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[BindGroupEntry {
-                binding: 0,
-                resource: BindingResource::TextureView(&atlas.create_view(&Default::default())),
-            }],
-        });
+        let (stops, group) = stop_resources(&device, &pipeline, &atlas, 1);
         let vertex_capacity = 256;
         let vertices = device.create_buffer(&BufferDescriptor {
             label: None,
@@ -144,13 +172,20 @@ impl Gpu {
             queue,
             pipeline,
             atlas,
+            stops,
             group,
             config,
             vertices,
             vertex_capacity,
         })
     }
-    pub fn draw(&mut self, size: [u32; 2], items: &[InstanceData], masks: &[u8]) -> Option<DrawTiming> {
+    pub fn draw(
+        &mut self,
+        size: [u32; 2],
+        items: &[InstanceData],
+        masks: &[u8],
+        stops: &[[u32; 2]],
+    ) -> Option<DrawTiming> {
         if [self.config.width, self.config.height] != size {
             [self.config.width, self.config.height] = size;
             self.surface.configure(&self.device, &self.config);
@@ -175,6 +210,27 @@ impl Gpu {
                 Extent3d {
                     width: SIDE as u32,
                     height: (masks.len() / SIDE) as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        if !stops.is_empty() {
+            let rows = (stops.len() / STOP_WIDTH) as u32;
+            if rows > self.stops.height() {
+                (self.stops, self.group) =
+                    stop_resources(&self.device, &self.pipeline, &self.atlas, rows.next_power_of_two());
+            }
+            self.queue.write_texture(
+                self.stops.as_image_copy(),
+                bytemuck::cast_slice(stops),
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((STOP_WIDTH * size_of::<[u32; 2]>()) as u32),
+                    rows_per_image: None,
+                },
+                Extent3d {
+                    width: STOP_WIDTH as u32,
+                    height: rows,
                     depth_or_array_layers: 1,
                 },
             );

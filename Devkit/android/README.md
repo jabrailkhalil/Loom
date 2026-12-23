@@ -43,7 +43,7 @@ python3 Devkit/android/ime_test.py 3
 
 GPUI ae35287 pins `wgpu 31.0.1` and `cosmic-text 0.19.0`. The renderer consumes `loom_host.h` commands directly, reuses a persistent vertex buffer, prefers `PresentMode::Mailbox` when supported, and loads `Roboto`, `NotoSansSymbols`, and lazily `NotoSansCJK-Regular.ttc` when CJK text is shaped.
 
-Scope is trusted demo screens. Bitmap media, shadow effects, arbitrary masks, rich text attachments, clipboard and URL opening remain incomplete or absent. Gradients use endpoint colors. The frame atlas is fixed at 1024 square.
+Scope is trusted demo screens. Bitmap media, shadow effects, arbitrary masks, rich text attachments, clipboard and URL opening remain incomplete or absent. Linear gradients on quads use up to 256 positioned stops. The per-frame table holds 262,144 stops. Quads that exceed the table use their endpoint colors. Path masks still use the first color. The frame atlas is fixed at 1024 square.
 
 ## Measurements
 
