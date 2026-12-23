@@ -134,10 +134,17 @@ index 494e87b7..11f5ef80 100644
              self.vertex_capacity = items.len().next_power_of_two();
              self.vertices = self.device.create_buffer(&BufferDescriptor {
 diff --git a/Devkit/android/src/paint.wgsl b/Devkit/android/src/paint.wgsl
-index d29bab26..5f336d88 100644
+index d29bab26..0f8b0996 100644
 --- a/Devkit/android/src/paint.wgsl
 +++ b/Devkit/android/src/paint.wgsl
-@@ -16,12 +16,41 @@ struct Output {
+@@ -10,18 +10,46 @@ struct Item {
+ }
+ 
+ struct Output {
+-    @location(0) rect: vec4f,
++    @location(0) @interpolate(flat) rect: vec4f,
+     @location(1) clip: vec4f,
+     @location(2) fill: vec4f,
      @location(3) end: vec4f,
      @location(4) radii: vec4f,
      @location(5) border: vec4f,
@@ -161,14 +168,13 @@ index d29bab26..5f336d88 100644
 +    if count == 0u { return mix(v.fill, v.end, t); }
 +    let base = u32(v.style.w);
 +    var low = 0u;
-+    var high = count;
-+    while low < high {
-+        let mid = (low + high) / 2u;
-+        if bitcast<f32>(stopAt(base + mid).x) <= t {
-+            low = mid + 1u;
-+        } else {
-+            high = mid;
-+        }
++    var span = count;
++    while span > 0u {
++        let nextSpan = span / 2u;
++        let probe = low + span - nextSpan;
++        let at = bitcast<f32>(stopAt(base + probe - 1u).x);
++        low = select(low, probe, at <= t);
++        span = nextSpan;
 +    }
 +    if low == 0u { return v.fill; }
 +    if low == count { return v.end; }
@@ -181,7 +187,7 @@ index d29bab26..5f336d88 100644
  
  @vertex fn vertex(v: Item, @builtin(vertex_index) id: u32) -> Output {
      var out = Output(v.rect,v.clip,v.fill,v.end,v.radii,v.border,v.style,v.screen,vec4f(0));
-@@ -44,8 +73,11 @@ struct Output {
+@@ -44,8 +72,11 @@ struct Output {
      let r = min(select(radii.x,radii.y,d.x > 0.0), min(halfSize.x,halfSize.y));
      let q = abs(d) - halfSize + r;
      let dist = length(max(q,vec2f(0))) + min(max(q.x,q.y),0.0) - r;

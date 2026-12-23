@@ -25,7 +25,7 @@ jobs:
       - name: Set up Mesa Vulkan
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers gdb
           mkdir -m 700 "$RUNNER_TEMP/xdg"
           echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
           rustc --version
@@ -50,7 +50,14 @@ jobs:
           git diff --check
           git diff | bash scripts/unsafe-diff.sh -
       - name: Check the fixed stage and shader
-        run: cargo test --manifest-path harness/Cargo.toml --locked --lib -- --test-threads=1 --nocapture
+        run: |
+          set -euo pipefail
+          if ! cargo test --manifest-path harness/Cargo.toml --locked --lib -- --test-threads=1 --nocapture; then
+            binary=$(cargo test --manifest-path harness/Cargo.toml --locked --lib --no-run --message-format=json | jq -r 'select(.profile.test and .executable != null) | .executable' | tail -1)
+            gdb --batch -ex run -ex 'bt 16' --args "$binary" --test-threads=1 --nocapture
+            exit 1
+          fi
+          cargo test --manifest-path harness/Cargo.toml --locked --lib -- --test-threads=4
       - name: Check optimized rendering
         run: cargo test --manifest-path harness/Cargo.toml --locked --lib --release -- --test-threads=1
   android:
