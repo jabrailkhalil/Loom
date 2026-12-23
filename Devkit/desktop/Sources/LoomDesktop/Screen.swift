@@ -2119,12 +2119,19 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
         return fieldCount > 1
     }
 
+    private func fieldWindow(_ e: Element, _ layout: FieldLayout) -> Affine {
+        guard layout.search?.icon != nil, let slide = e.renderObject as? SearchSlide else { return window(e) }
+        return Affine.translation(slide.remaining(at: painter.time), 0).then(window(e))
+    }
+
     private func spot(_ e: Element, _ field: Field, _ p: CGPoint) -> FieldSpot {
-        window(e).inverse.map { FieldLayout(e, type, field: field, texts: painter.texts).spot($0.apply(p)) } ?? FieldSpot(offset: 0, line: 0)
+        let layout = FieldLayout(e, type, field: field, texts: painter.texts)
+        return fieldWindow(e, layout).inverse.map { layout.spot($0.apply(p)) } ?? FieldSpot(offset: 0, line: 0)
     }
 
     private func character(_ e: Element, _ field: Field, under p: CGPoint) -> Int {
-        window(e).inverse.map { FieldLayout(e, type, field: field, texts: painter.texts).character(under: $0.apply(p)) } ?? 0
+        let layout = FieldLayout(e, type, field: field, texts: painter.texts)
+        return fieldWindow(e, layout).inverse.map { layout.character(under: $0.apply(p)) } ?? 0
     }
 
     private func clears(_ e: Element, at local: CGPoint) -> Bool {
@@ -2536,7 +2543,7 @@ final class Screen: LoomRuntimeDelegate, LoomFrameDriver {
         guard e.kind != .codeField else { return window(e).then(placement).bounds(rect) }
         if !range.isEmpty, let first = layout.rects(range).first { rect = first }
         let left = min(max(rect.minX, area.minX), area.maxX), top = min(max(rect.minY, area.minY), area.maxY)
-        return window(e).then(placement).bounds(CGRect(x: left, y: top, width: max(0, min(rect.maxX, area.maxX) - left), height: max(0, min(rect.maxY, area.maxY) - top)))
+        return fieldWindow(e, layout).then(placement).bounds(CGRect(x: left, y: top, width: max(0, min(rect.maxX, area.maxX) - left), height: max(0, min(rect.maxY, area.maxY) - top)))
     }
 
     func index(_ session: UInt32, _ p: CGPoint) -> Int? {
