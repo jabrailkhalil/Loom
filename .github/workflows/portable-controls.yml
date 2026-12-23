@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: TelegramMessenger/Loom
-          ref: bbc247ccec74edce5613b1c3aea526d4c6e92928
+          ref: b760c7b38441ba4652ed603e7a03bd7e643774ec
           path: source
           persist-credentials: false
       - name: Install Swift signing keys
@@ -54,3 +54,11 @@ jobs:
       - name: Check AccessKit export on base and candidate
         if: "!cancelled() && matrix.suite == 'desktop' && env.LOOM_HOST_LIBRARY != ''"
         run: bash verify.sh access
+      - name: Run both upstream Linux shards on the unmodified base
+        if: "!cancelled() && matrix.suite == 'portable'"
+        shell: bash
+        working-directory: source
+        run: |
+          git diff --exit-code
+          swift test --filter 'LoomTests\.[A-K]'
+          swift test --filter 'LoomTests\.[L-Z]|Loom3DPhysicsTests'

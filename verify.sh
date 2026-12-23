@@ -50,17 +50,18 @@ case "$1" in
     ;;
   desktop)
     positive desktop FieldTests.testAParagraphStartsAtTheEdge testAParagraphStartsAtTheEdge
-    verify editor desktop FieldTests testEditingDirectionFollowsHardBreaksInBoundText
+    verify editor desktop FieldTests testEditingBlockFollowsHardBreaks
     ;;
   access)
     positive desktop AccessTests test
     verify access desktop AccessTests testAccessKitClipsPartialFrames
     ;;
   geometry)
+    positive core PortableGeometryTests testAffineCompositionAndBounds
     git apply "$proof/geometry.tests.patch"
     log="$RUNNER_TEMP/bridge-baseline.log"
     if run_tests core "$2" 2>&1 | tee "$log"; then exit 1; fi
-    grep -E 'error: .*([Gg]eometry|LoomPoint|cgPoint|CGPoint|LoomRect|cgRect|CGRect|CGSize|cgSize)' "$log"
+    grep -E 'PortableGeometryTests.swift:[0-9]+:[0-9]+: error: .*([Gg]eometry|LoomPoint|cgPoint|CGPoint|LoomRect|cgRect|CGRect|CGSize|cgSize)' "$log"
     git apply "$proof/geometry.source.patch"
     cat "$proof/geometry.source.patch" "$proof/geometry.tests.patch" | bash scripts/unsafe-diff.sh -
     positive core "$2" "$3"

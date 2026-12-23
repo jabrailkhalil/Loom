@@ -1,12 +1,12 @@
 diff --git a/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift b/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift
-index a907d3a3..c8bd82d3 100644
+index 013be57e..a0c0ac11 100644
 --- a/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift
 +++ b/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift
 @@ -587,6 +587,19 @@ final class FieldTests: XCTestCase {
          }
      }
  
-+    func testEditingDirectionFollowsHardBreaksInBoundText() throws {
++    func testEditingBlockFollowsHardBreaks() throws {
 +        let (screen, field) = try noteScreen("", ".lineLimit(4)")
 +        let element = try XCTUnwrap(field.element)
 +        let block = Field.block(element, screen.type, width: 280, text: "abc\r\n\u{05D0}\u{05D1}\u{2029}def")
