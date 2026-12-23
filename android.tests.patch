@@ -1,0 +1,44 @@
+diff --git a/Devkit/android/src/touch.rs b/Devkit/android/src/touch.rs
+index b1801fa5..918d6019 100644
+--- a/Devkit/android/src/touch.rs
++++ b/Devkit/android/src/touch.rs
+@@ -528,6 +528,39 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn release_in_the_velocity_window_still_expires_after_a_pause() {
++        let down = TouchSample { action: TouchAction::Down, pointer_id: 1, pointer_count: 1, x: 0.0, y: 200.0, time_s: 0.0 };
++        let mut tracker = TouchTracker::default();
++        tracker.process(down);
++        tracker.process(TouchSample { action: TouchAction::Move, y: 100.0, time_s: 0.020, ..down });
++        let release = tracker.process(TouchSample { action: TouchAction::Up, y: 100.0, time_s: 0.080, ..down });
++        assert!(matches!(release, TouchOutcome::Release { dragged: true, velocity_y, .. } if velocity_y == 0.0));
++    }
++
++    #[test]
++    fn reversing_after_a_pause_flings_in_the_new_direction() {
++        let down = TouchSample { action: TouchAction::Down, pointer_id: 1, pointer_count: 1, x: 0.0, y: 200.0, time_s: 0.0 };
++        let mut tracker = TouchTracker::default();
++        tracker.process(down);
++        tracker.process(TouchSample { action: TouchAction::Move, y: 100.0, time_s: 0.020, ..down });
++        let moved = tracker.process(TouchSample { action: TouchAction::Move, y: 110.0, time_s: 0.080, ..down });
++        assert!(matches!(moved, TouchOutcome::Scroll { dy, velocity_y, .. } if dy == 10.0 && velocity_y == 0.0));
++        let release = tracker.process(TouchSample { action: TouchAction::Up, y: 120.0, time_s: 0.090, ..down });
++        assert!(matches!(release, TouchOutcome::Release { final_dy, velocity_y, .. }
++            if final_dy == 10.0 && (velocity_y - 1000.0).abs() < 0.01));
++    }
++
++    #[test]
++    fn continuous_motion_can_span_more_than_the_stale_gap() {
++        let down = TouchSample { action: TouchAction::Down, pointer_id: 1, pointer_count: 1, x: 0.0, y: 200.0, time_s: 0.0 };
++        let mut tracker = TouchTracker::default();
++        tracker.process(down);
++        tracker.process(TouchSample { action: TouchAction::Move, y: 188.0, time_s: 12_000_000.0 * 1e-9, ..down });
++        let release = tracker.process(TouchSample { action: TouchAction::Up, y: 138.0, time_s: 62_000_000.0 * 1e-9, ..down });
++        assert!(matches!(release, TouchOutcome::Release { velocity_y, .. } if (velocity_y + 1000.0).abs() < 0.01));
++    }
++
+     #[test]
+     fn replay_60hz_and_120hz_agree_on_velocity_and_distance() {
+         let (dist60, vel60, tap60) = replay(60, 0.25, 1200.0);

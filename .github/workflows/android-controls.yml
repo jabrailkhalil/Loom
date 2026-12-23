@@ -1,0 +1,57 @@
+name: Android touch replay
+on:
+  push:
+    branches: [verify/android-stale-velocity]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Loom
+          ref: b760c7b38441ba4652ed603e7a03bd7e643774ec
+          path: source
+          persist-credentials: false
+      - name: Replay Android touch and fling on the unchanged base
+        working-directory: source
+        shell: bash
+        run: |
+          rustc --version
+          rustc --edition=2024 --test Devkit/android/src/touch.rs -o ../touch.exe
+          ../touch.exe
+          rustc --edition=2024 --test Devkit/android/src/fling.rs -o ../fling.exe
+          ../fling.exe
+      - name: Reproduce both failures with tests only
+        working-directory: source
+        shell: bash
+        run: |
+          git apply ../android.tests.patch
+          rustc --edition=2024 --test Devkit/android/src/touch.rs -o ../red.exe
+          if ../red.exe 2>&1 | tee ../negative.log; then exit 1; fi
+          grep -F 'tests::reversing_after_a_pause_flings_in_the_new_direction ... FAILED' ../negative.log
+          grep -F 'tests::release_in_the_velocity_window_still_expires_after_a_pause ... FAILED' ../negative.log
+          grep -F 'tests::continuous_motion_can_span_more_than_the_stale_gap ... ok' ../negative.log
+          grep -F '2 failed;' ../negative.log
+          git apply -R ../android.tests.patch
+          git diff --exit-code
+      - name: Replay the fixed tracker with and without optimization
+        working-directory: source
+        shell: bash
+        run: |
+          git apply ../android.fix.patch
+          git diff --check
+          git diff | bash scripts/unsafe-diff.sh -
+          rustc --edition=2024 --test Devkit/android/src/touch.rs -o ../debug.exe
+          ../debug.exe
+          rustc --edition=2024 --test -O Devkit/android/src/touch.rs -o ../release.exe
+          ../release.exe
