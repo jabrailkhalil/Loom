@@ -1,0 +1,63 @@
+name: GPUI cache comparison
+on:
+  push:
+    branches: [validation/loom-arena-545-8c2a6c99]
+permissions:
+  contents: read
+jobs:
+  candidate:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: macos-15
+    timeout-minutes: 110
+    env:
+      LOOM_BENCH: '1'
+      CANDIDATE: 5f3c47220843d967607f7eabf251cec6b58a9fcc
+      BASE: 8c2a6c998ea0bcdbfd439a189016996a6ad5861a
+      SCENES: chatlist-reorder,chat-fling-live,media-grid-zoom
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - name: Record CPU, Metal device and build configuration
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse HEAD~1)" = "$BASE"
+          git diff --check "$BASE" HEAD
+          git diff "$BASE" HEAD | bash scripts/unsafe-diff.sh -
+          git diff --exit-code "$BASE" HEAD -- Benchmarks tools/arena Sources/LoomBenchSupport
+          git worktree add --detach "$RUNNER_TEMP/original" "$BASE"
+          if test -d /Applications/Xcode_26.2.app; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcodebuild -version
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+          swift --version
+          swift -e 'import Metal; print("Device", MTLCreateSystemDefaultDevice()!.name)'
+          sysctl -n machdep.cpu.brand_string
+          cargo --version
+      - name: Run GPUI release tests including the new case
+        run: |
+          set -euo pipefail
+          bash Devkit/gpui/build.sh
+          cd Devkit/gpui
+          cargo test --release --locked --lib > "$RUNNER_TEMP/cargo.log" 2>&1 || { tail -64 "$RUNNER_TEMP/cargo.log"; exit 1; }
+          grep -E 'path_bounds_matches_the_joined_point_box .* ok|test result:' "$RUNNER_TEMP/cargo.log"
+          grep -q 'path_bounds_matches_the_joined_point_box .* ok' "$RUNNER_TEMP/cargo.log"
+      - name: Compare release memory, frame time and pictures
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP/original" && bash Devkit/gpui/build.sh) > "$RUNNER_TEMP/base-rust.log" 2>&1 || { tail -50 "$RUNNER_TEMP/base-rust.log"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/reports"
+          tools/arena/arena duel --base "$RUNNER_TEMP/original" --backend gpui --runs 5 --quiet --wait 10 --json "$RUNNER_TEMP/reports/duel.json" --keep "$RUNNER_TEMP/duel" chatlist-reorder chat-fling-live media-grid-zoom
+          cp "$RUNNER_TEMP/duel"/{base,head}.json "$RUNNER_TEMP/reports/"
+          git diff --exit-code -- tools/arena Benchmarks/LoomLayoutBench Sources
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: memory-duel
+          path: ${{ runner.temp }}/reports/*.json
+          if-no-files-found: warn
