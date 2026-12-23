@@ -20,13 +20,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: candidate
-          fetch-depth: 5
-          ref: ee61bece9302428ff68424f5886afdc633bcfac0
+          fetch-depth: 2
+          ref: b7374b1c37de254490ef203e4d28a5759c44b054
           persist-credentials: false
       - name: Use unchanged List and frame readers with resource-free tiles
         run: |
           set -euo pipefail
-          git -C candidate worktree add --detach "$PWD/original" 52f1a85c4199f37a7952f6405858ed9b689f19da
+          git -C candidate worktree add --detach "$PWD/original" 63efc19c43c895f958b8db701bce1b313ea54de7
           diff -q original/Devkit/gpui/src/v2/frame.rs candidate/Devkit/gpui/src/v2/frame.rs
           mkdir src
           cp original/Devkit/gpui/src/v2/list.rs src/base.rs
@@ -76,13 +76,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           path: candidate
-          fetch-depth: 5
-          ref: ee61bece9302428ff68424f5886afdc633bcfac0
+          fetch-depth: 2
+          ref: b7374b1c37de254490ef203e4d28a5759c44b054
           persist-credentials: false
       - name: Extract both implementations without edits
         run: |
           set -euo pipefail
-          git -C candidate worktree add --detach "$PWD/original" 52f1a85c4199f37a7952f6405858ed9b689f19da
+          git -C candidate worktree add --detach "$PWD/original" 63efc19c43c895f958b8db701bce1b313ea54de7
           python3 extract.py original candidate
           python3 - <<'PY'
           from pathlib import Path

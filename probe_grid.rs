@@ -5,6 +5,7 @@ use std::{hint::black_box, time::Instant};
 #[derive(Clone, Copy, Default)] pub enum CornerCurve { #[default] Circular, Continuous }
 #[derive(Clone, Copy)] pub struct DevicePixels(pub i32);
 #[derive(Clone, Copy)] pub struct Size<T>{pub width:T,pub height:T}
+pub fn size(width:DevicePixels,height:DevicePixels)->Size<DevicePixels>{Size{width,height}}
 mod frame {
     use std::rc::Rc;
     use gpui::CornerCurve;
