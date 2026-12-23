@@ -1,0 +1,40 @@
+name: Check resource lookup independently from the renderer
+on:
+  push:
+    branches: [validation/loom-lookup-538-c8e25cfd]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: loom
+          ref: c8e25cfd815c528e0397985bb2d3bd0816154c23
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Extract the exact map and lookup implementations
+        run: |
+          set -euo pipefail
+          rustc --version
+          python3 extract.py
+      - name: Compare original and optimized lookups with a BTreeMap
+        run: |
+          set -euo pipefail
+          for variant in before after; do
+            rustc --edition 2024 -O "$variant.rs"
+            ./"$variant"
+          done
+      - name: Check that the oracle catches lost tombstones and missed base lookups
+        run: |
+          set -euo pipefail
+          for variant in deleted empty; do
+            rustc --edition 2024 -O "$variant.rs"
+            if ./"$variant" 2> "$variant.log"; then exit 1; fi
+            grep -F 'lookup mismatch mask=' "$variant.log"
+          done
