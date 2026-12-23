@@ -1,0 +1,68 @@
+name: Compare LoomDesktop backdrop setup on Linux
+on:
+  push:
+    branches: [validation/loom-desktop-536-29a8e6d8]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          path: loom
+          ref: ae11f542095f223dd9af7dbb04e24c7e9143117e
+          persist-credentials: false
+      - name: Set up GPUI capture
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "ae11f542095f223dd9af7dbb04e24c7e9143117e"
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config libxkbcommon-x11-0 xvfb xauth
+          mkdir -p "$RUNNER_TEMP/xdg"
+          chmod 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          rustc --version
+      - name: Reproduce duplicate storage on the original implementation
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          git apply --whitespace=error ../before.diff
+          git diff | bash scripts/unsafe-diff.sh -
+          cd Devkit/gpui
+          if cargo test --locked --release --features capture --lib desktop::backdrop::tests::only_the_shrink_and_composite_passes_share_backdrop_uniforms -- --exact 2>&1 | tee "$RUNNER_TEMP/before.log"; then exit 1; fi
+          grep -F 'assertion failed: Rc::ptr_eq(uniforms[0], uniforms[3])' "$RUNNER_TEMP/before.log"
+          grep -F '0 passed; 1 failed' "$RUNNER_TEMP/before.log"
+      - name: Check production diff and run all backdrop tests with captures
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          git apply -R ../before.diff
+          git diff --exit-code
+          git apply --whitespace=error ../after.diff
+          git diff --check
+          test "$(git diff --name-only)" = "Devkit/gpui/src/desktop/backdrop.rs"
+          test "$(git hash-object Devkit/gpui/src/desktop/backdrop.rs)" = "abdfe8b791a4ba7cae13cbd77e75b3cd207a1390"
+          git diff | bash scripts/unsafe-diff.sh -
+          cd Devkit/gpui
+          xvfb-run -a cargo test --locked --release --features capture --lib desktop::backdrop:: -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/after.log"
+          grep -F 'only_the_shrink_and_composite_passes_share_backdrop_uniforms ... ok' "$RUNNER_TEMP/after.log"
+          grep -F 'colors_meet_softly_inside_the_bounds_only ... ok' "$RUNNER_TEMP/after.log"
+          grep -F 'nothing_outside_the_bounds_leaks_in ... ok' "$RUNNER_TEMP/after.log"
+          grep -F 'colors_tones_corners_and_opacity_apply ... ok' "$RUNNER_TEMP/after.log"
+          grep -F 'an_edge_fades_toward_its_side ... ok' "$RUNNER_TEMP/after.log"
+      - name: Compare uniforms and measure the four effect preparations in alternating order
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          cat ../comparison.rs >> Devkit/gpui/src/desktop/backdrop.rs
+          cd Devkit/gpui
+          cargo test --locked --release --features capture --lib desktop::backdrop::effect_comparison::compare_backdrop_setup -- --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/timing.log"
+          grep -F 'BACKDROP_SETUP_NS' "$RUNNER_TEMP/timing.log"
