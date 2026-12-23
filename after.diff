@@ -1,0 +1,99 @@
+diff --git a/Devkit/gpui/src/desktop/backdrop.rs b/Devkit/gpui/src/desktop/backdrop.rs
+index cd839e1..2b4980c 100644
+--- a/Devkit/gpui/src/desktop/backdrop.rs
++++ b/Devkit/gpui/src/desktop/backdrop.rs
+@@ -4,7 +4,7 @@ use super::{
+     stage::{self, corners, rect},
+ };
+ use gpui::{
+-    BackdropEffect, Bounds, Corners, EffectBinding, EffectBlend, EffectFormat, EffectShader, EffectStep, EffectTarget, EffectTexture, Pixels, Window,
++    BackdropEffect, Bounds, Corners, EffectBinding, EffectBlend, EffectFormat, EffectShader, EffectStep, EffectTarget, EffectTexture, Pixels, ScaledPixels, Window,
+ };
+ use safer_ffi::prelude::*;
+ use std::rc::Rc;
+@@ -64,20 +64,24 @@ impl Backdrop {
+     pub fn paint(&self, window: &mut Window) {
+         let scale = window.scale_factor();
+         let Some(area) = area(self.bounds, scale) else { return };
++        window.paint_backdrop_effect(Rc::new(self.effect(area, scale)));
++    }
++
++    fn effect(&self, area: Bounds<ScaledPixels>, scale: f32) -> BackdropEffect {
+         let params = self.params(area.map(|v| v.as_f32()), scale);
+         let step = params[12];
+         let size = [area.size.width, area.size.height].map(|side| (side.as_f32() / step).ceil().max(1.) as u32);
+         let texture = EffectTexture { size, format: EffectFormat::Rgba16Float, mip_levels: 1 };
++        let shared: Rc<[f32]> = Rc::from(params.as_slice());
+         let draw = |fragment, source, along: [f32; 2], target| {
+-            let mut params = params;
+-            params[13..15].copy_from_slice(&along);
+             let frame = matches!(target, EffectTarget::Frame);
+-            let mut bindings = Vec::with_capacity(if along == [0., 0.] { 3 } else { 2 });
+-            bindings.push(source);
+-            bindings.push(EffectBinding::Uniform(params.as_slice().into()));
+-            if along == [0., 0.] {
+-                bindings.push(EffectBinding::LinearSampler);
+-            }
++            let bindings = if along == [0., 0.] {
++                vec![source, EffectBinding::Uniform(shared.clone()), EffectBinding::LinearSampler]
++            } else {
++                let mut blur = params;
++                blur[13..15].copy_from_slice(&along);
++                vec![source, EffectBinding::Uniform(Rc::from(blur.as_slice()))]
++            };
+             EffectStep::Draw {
+                 shader: SHADER,
+                 vertex: "backdrop_vert",
+@@ -90,7 +94,7 @@ impl Backdrop {
+             }
+         };
+         let texel = |index| EffectTarget::Texture { index, mip: 0 };
+-        window.paint_backdrop_effect(Rc::new(BackdropEffect {
++        BackdropEffect {
+             bounds: area,
+             textures: vec![texture; 2],
+             steps: vec![
+@@ -99,7 +103,7 @@ impl Backdrop {
+                 draw("backdrop_blur", EffectBinding::Texture(1), [0., 1.], texel(0)),
+                 draw("backdrop_frag", EffectBinding::Texture(0), [0., 0.], EffectTarget::Frame),
+             ],
+-        }));
++        }
+     }
+ }
+ 
+@@ -123,6 +127,34 @@ pub fn loom_backdrop(x: f32, y: f32, w: f32, h: f32, a: f32, b: f32, c: f32, d:
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn only_the_shrink_and_composite_passes_share_backdrop_uniforms() {
++        let backdrop = Backdrop {
++            bounds: rect(3., 5., 100., 40.),
++            radii: corners(1., 2., 3., 4.),
++            look: LoomBackdrop {
++                blur: 12., saturation: 1.5, brightness: 0.25, edge: -6., opacity: 0.5,
++                tint: 0xff0000ff, tone: 0x00ff00ff, darken: 0x0000ffff,
++            },
++            levels: std::array::from_fn(|i| i as f32 / 32.),
++        };
++        let effect = backdrop.effect(area(backdrop.bounds, 2.).unwrap(), 2.);
++        assert_eq!(effect.steps.len(), 4);
++        let uniforms: Vec<_> = effect.steps.iter().filter_map(|pass| match &pass.bindings()[1] {
++            EffectBinding::Uniform(values) => Some(values),
++            _ => None,
++        }).collect();
++        assert_eq!(uniforms.len(), 4);
++        let directions = [[0., 0.], [1., 0.], [0., 1.], [0., 0.]];
++        for (values, [x, y]) in uniforms.iter().zip(directions) {
++            assert_eq!(&values[..12], &[6., 10., 200., 80., 2., 4., 6., 8., 24., 1.5, 0.25, -12.]);
++            assert_eq!(&values[12..16], &[8., x, y, 0.5]);
++            assert_eq!(&values[16..28], &[1., 0., 0., 1., 0., 1., 0., 1., 0., 0., 1., 1.]);
++            assert_eq!(&values[28..], &backdrop.levels);
++        }
++        assert!(Rc::ptr_eq(uniforms[0], uniforms[3]));
++    }
++
+     #[test]
+     fn a_large_blur_works_on_fewer_pixels() {
+         for (sigma, expected) in [(0.01, 1.), (3.9, 1.), (4., 2.), (30., 8.), (60., 16.), (400., 32.)] {
