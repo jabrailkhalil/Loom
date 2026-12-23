@@ -12,7 +12,7 @@ jobs:
       run:
         shell: bash
     env:
-      MSYS2_ARG_CONV_EXCL: /STACK:
+      MSYS2_ARG_CONV_EXCL: "/STACK:"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,13 +37,13 @@ jobs:
         if: "!cancelled()"
         working-directory: source
         run: |
-          git apply ../geometry.patch
+          git apply --index ../geometry.patch
           swift test -Xlinker /STACK:8388608 --filter PortableGeometryTests
       - name: Check text direction on Windows
         if: "!cancelled()"
         working-directory: source
         run: |
-          git apply --reverse ../geometry.patch
+          git apply --index --reverse ../geometry.patch
           git diff --exit-code
-          git apply ../direction.patch
+          git apply --index ../direction.patch
           swift test -Xlinker /STACK:8388608 --filter TextDirectionTests
