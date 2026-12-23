@@ -1,0 +1,60 @@
+name: Check mirror log storage
+on:
+  push:
+    branches: ['verify/trimming-5300f3028af4']
+permissions:
+  contents: read
+jobs:
+  storage:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15-intel]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 5300f3028af48a9ce9598cd3e6e3d492bbd1e9f3
+          path: base
+          persist-credentials: false
+      - name: Test the actual source and suite before and after the patch
+        run: |
+          set -euo pipefail
+          swift --version
+          test "$(git -C base rev-parse HEAD)" = 5300f3028af48a9ce9598cd3e6e3d492bbd1e9f3
+          (cd base && cat ../fix.patch ../tests.patch | bash scripts/unsafe-diff.sh -)
+          mkdir -p isolated/Sources/LoomUI isolated/Tests/LoomUIPortableTests
+          cat >isolated/Package.swift <<'SWIFT'
+          // swift-tools-version: 5.9
+          import PackageDescription
+          let package = Package(name: "Check", targets: [
+              .target(name: "LoomUI"),
+              .testTarget(name: "LoomUIPortableTests", dependencies: ["LoomUI"])
+          ])
+          SWIFT
+          function exercise {
+            cp base/Sources/LoomUI/Portable/GPUIMirrorLog.swift isolated/Sources/LoomUI/
+            cp base/Tests/LoomUIPortableTests/GPUIMirrorLogTests.swift isolated/Tests/LoomUIPortableTests/
+            swift test --package-path isolated -c release
+          }
+          function compile {
+            swiftc -O -whole-module-optimization base/Sources/LoomUI/Portable/GPUIMirrorLog.swift main.swift -o "$1"
+          }
+          compile old
+          exercise 2>&1 | tee baseline.log
+          grep -q 'Executed 9 tests, with 0 failures' baseline.log
+          git -C base apply --whitespace=error-all ../tests.patch
+          if exercise 2>&1 | tee control.log; then exit 1; fi
+          grep -q 'Executed 11 tests, with 2 failures' control.log
+          grep -E 'testSmallFrameAfterABurstReleasesExcessStorage.*failed' control.log
+          grep -E 'testRemovingTheLastReaderReleasesStorage.*failed' control.log
+          git -C base apply --whitespace=error-all ../fix.patch
+          compile new
+          exercise 2>&1 | tee updated.log
+          grep -q 'Executed 11 tests, with 0 failures' updated.log
+          python3 compare.py

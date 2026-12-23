@@ -1,0 +1,33 @@
+--- a/Tests/LoomUIPortableTests/GPUIMirrorLogTests.swift
++++ b/Tests/LoomUIPortableTests/GPUIMirrorLogTests.swift
+@@ -99,6 +99,30 @@
+         XCTAssertEqual(take(second), ["1:8"])
+     }
+ 
++    func testSmallFrameAfterABurstReleasesExcessStorage() {
++        let reader = ObjectIdentifier(first)
++        log.add(reader)
++        for step in 0 ..< GPUIMirrorLog.capacity { touch(step % 2, .place) }
++        let burst = log.take(reader)
++        XCTAssertEqual(burst?.count, GPUIMirrorLog.capacity)
++        XCTAssertEqual(take(first), [])
++        touch(2, .tree)
++        XCTAssertEqual(take(first), ["2:8"])
++        XCTAssertLessThan(log.touched.capacity, GPUIMirrorLog.capacity)
++        XCTAssertEqual(burst?.last?.id, ObjectIdentifier(layers[1]))
++        XCTAssertEqual(burst?.last?.parts, .place)
++        touch(0, .look)
++        XCTAssertEqual(take(first), ["0:2"])
++    }
++
++    func testRemovingTheLastReaderReleasesStorage() {
++        log.add(ObjectIdentifier(first))
++        for step in 0 ..< 1_024 { touch(step % 2, .look) }
++        XCTAssertEqual(take(first)?.count, 1_024)
++        log.remove(ObjectIdentifier(first))
++        XCTAssertEqual(log.touched.capacity, 0)
++    }
++
+     func testWholeCoversEveryPart() {
+         XCTAssertTrue(GPUILayerParts.whole.isSuperset(of: [.place, .look, .contents, .tree, .motion]))
+     }
