@@ -253,6 +253,9 @@ impl<T: ?Sized> Default for Edits<T> {
 
 impl<T: ?Sized> Edits<T> {
     fn get<'a>(&'a self, base: &'a Table<T>, id: u64) -> Option<&'a (u64, Rc<T>)> {
+        if self.0.is_empty() {
+            return base.get(&id);
+        }
         match self.0.get(&id) {
             Some(edit) => edit.as_ref(),
             None => base.get(&id),

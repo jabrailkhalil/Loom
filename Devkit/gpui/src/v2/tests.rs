@@ -1202,6 +1202,39 @@ fn group_opacity_fades_a_bordered_fill_as_one_picture() {
 }
 
 #[test]
+fn draw_only_text_frames_match_registered_frames() {
+    let frame = |register: bool| {
+        let mut list = List::new();
+        if register {
+            list.push(
+                22,
+                &[
+                    7, 0, 1, 0, 4, 4, 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000,
+                    0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000,
+                    0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000, 0xffff0000,
+                ],
+            );
+            let mut text = vec![3, 0, 1, 0, 4];
+            for (x, color) in [(0., RED), (4., GREEN), (8., BLUE), (12., WHITE)] {
+                text.extend([7, 0, F(x), 0, color]);
+            }
+            list.push(19, &text);
+        }
+        list.push(21, &[3, 0, 1, 0, F(4.), F(4.), 0, 0, 0, 0, 0]);
+        list.finish()
+    };
+    let mut s = surface(24, 12);
+    let seeded = s.read(&frame(true)).unwrap();
+    let drawn = s.read(&frame(false)).unwrap();
+    assert!(seeded.chunks(4).any(|p| p != [0; 4]));
+    assert_eq!(seeded, drawn);
+    assert_eq!(drawn, surface(24, 12).read(&frame(true)).unwrap());
+    let mut unknown = List::new();
+    unknown.push(21, &[9, 0, 1, 0, F(4.), F(4.), 0, 0, 0, 0, 0]);
+    assert!(surface(24, 12).read(&unknown.finish()).is_err());
+}
+
+#[test]
 fn nested_changing_groups_share_leveled_scratch_pages() {
     // A mask inside a rotation inside a fading group, all changing each frame.
     let frame = |step: u32| {
