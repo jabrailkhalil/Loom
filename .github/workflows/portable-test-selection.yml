@@ -1,0 +1,61 @@
+name: Verify the Linux Swift test selection
+on:
+  push:
+    branches: [validation/loom-linux-argv-7ef4095f]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 7ef4095f9ab0fc754e7ec70a0d8515ff700cd313
+          persist-credentials: false
+      - name: Import Swift signing keys for Swiftly
+        if: runner.os == 'Linux'
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        if: runner.os != 'Windows'
+        with:
+          swift-version: '6.2.3'
+      - name: Reproduce the original Linux argv error on clean main
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "7ef4095f9ab0fc754e7ec70a0d8515ff700cd313"
+          for target in LoomGeometry LoomCore LoomCompiler LoomCoreAnimation; do
+            swift build --target "$target"
+          done
+          if swift test --filter 'LoomTests\.[L-Z]|Loom3DPhysicsTests' > "$RUNNER_TEMP/old.log" 2>&1; then exit 1; fi
+          grep -q 'posix_spawn error: Argument list too long (7)' "$RUNNER_TEMP/old.log"
+      - name: Run all three shards and compare the exact XCTest ids
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift test --filter 'LoomTests\.[A-K]' > "$RUNNER_TEMP/first.log" 2>&1 || { tail -30 "$RUNNER_TEMP/first.log"; exit 1; }
+          swift test --filter 'LoomTests\.[L-R]' > "$RUNNER_TEMP/left.log" 2>&1 || { tail -30 "$RUNNER_TEMP/left.log"; exit 1; }
+          swift test --filter 'LoomTests\.[S-Z]|Loom3DPhysicsTests' > "$RUNNER_TEMP/right.log" 2>&1 || { tail -30 "$RUNNER_TEMP/right.log"; exit 1; }
+          python3 - <<'PY'
+          import json, os, re
+          from collections import Counter
+          from pathlib import Path
+          folder=Path(os.environ['RUNNER_TEMP'])
+          err=next(line for line in (folder/'old.log').read_text().splitlines() if 'posix_spawn error: Argument list too long (7)' in line)
+          ids=json.loads(err.split(chr(96))[1])[1].split(',')
+          assert len(ids)==len(set(ids))==1806 and len(','.join(ids).encode())==135656
+          expected=Counter(item.split('.',1)[1].replace('/','.',1) for item in ids)
+          seen=Counter()
+          for section in ('first','left','right'):
+              text=(folder/(section+'.log')).read_text()
+              actual=re.findall("Test Case '([^']+)' started at",text)
+              assert actual and '0 failures' in text
+              print(section, len(actual),len(re.findall("Test Case '[^']+' skipped",text)))
+              if section!='first':seen.update(actual)
+          assert expected==seen,(len(expected), len(seen), list((expected-seen).keys())[:4],list((seen-expected).keys())[:4])
+          print("IDENTICAL_SELECTION",sum(seen.values()))
+          PY
