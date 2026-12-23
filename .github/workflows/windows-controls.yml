@@ -1,0 +1,49 @@
+name: Windows portable controls
+on:
+  push:
+    branches: [verify/windows-portable-loom]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    env:
+      MSYS2_ARG_CONV_EXCL: /STACK:
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 6be5e51e483f3e567c8a3404af7fd876d41b3910
+          path: source
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@main
+        with:
+          swift-version: 'swift-6.2.3-release'
+          swift-build: '6.2.3-RELEASE'
+      - name: Check clean main on Windows
+        working-directory: source
+        run: |
+          swift --version
+          git diff --exit-code
+          swift test -Xlinker /STACK:8388608 --filter 'HostedPlaybackRulesTests|ScreenResolverTests'
+      - name: Check the Foundation API on Windows
+        if: "!cancelled()"
+        working-directory: source
+        run: |
+          git apply ../geometry.patch
+          swift test -Xlinker /STACK:8388608 --filter PortableGeometryTests
+      - name: Check text direction on Windows
+        if: "!cancelled()"
+        working-directory: source
+        run: |
+          git apply --reverse ../geometry.patch
+          git diff --exit-code
+          git apply ../direction.patch
+          swift test -Xlinker /STACK:8388608 --filter TextDirectionTests
