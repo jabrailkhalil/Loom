@@ -23,6 +23,11 @@ jobs:
           ref: 6be5e51e483f3e567c8a3404af7fd876d41b3910
           path: source
           persist-credentials: false
+      - name: Validate committed patches on the clean index
+        working-directory: source
+        run: |
+          git -C .. show HEAD:geometry.patch | git apply --cached --check -
+          git -C .. show HEAD:direction.patch | git apply --cached --check -
       - uses: compnerd/gha-setup-swift@main
         with:
           swift-version: 'swift-6.2.3-release'
@@ -37,13 +42,19 @@ jobs:
         if: "!cancelled()"
         working-directory: source
         run: |
-          git apply --index ../geometry.patch
+          git -C .. show HEAD:geometry.patch | git apply --cached -
+          git restore --worktree -- Sources/LoomCore/ChartLegendChipLayout.swift Sources/LoomCoreAnimation/Layers.swift Sources/LoomGeometry/CoreGraphicsBridge.swift Tests/LoomTests/PortableGeometryTests.swift
+          git diff --exit-code
+          test "$(git diff --cached --abbrev=8 | git hash-object --stdin)" = "$(git -C .. rev-parse HEAD:geometry.patch)"
           swift test -Xlinker /STACK:8388608 --filter PortableGeometryTests
       - name: Check text direction on Windows
         if: "!cancelled()"
         working-directory: source
         run: |
-          git apply --index --reverse ../geometry.patch
+          git restore --source=HEAD --staged --worktree -- Sources/LoomCore/ChartLegendChipLayout.swift Sources/LoomCoreAnimation/Layers.swift Sources/LoomGeometry/CoreGraphicsBridge.swift Tests/LoomTests/PortableGeometryTests.swift
+          git diff HEAD --exit-code
+          git -C .. show HEAD:direction.patch | git apply --cached -
+          git restore --worktree -- Sources/LoomCore/TextDirection.swift Tests/LoomTests/TextDirectionTests.swift
           git diff --exit-code
-          git apply --index ../direction.patch
+          test "$(git diff --cached --abbrev=8 | git hash-object --stdin)" = "$(git -C .. rev-parse HEAD:direction.patch)"
           swift test -Xlinker /STACK:8388608 --filter TextDirectionTests
