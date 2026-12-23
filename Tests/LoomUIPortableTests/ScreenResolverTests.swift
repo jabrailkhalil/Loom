@@ -226,8 +226,14 @@ final class ScreenResolverTests: XCTestCase {
     }
 
     private func changeRow(_ source: String?, at time: TimeInterval, _ resolver: LoomScreenResolver) throws {
+        func stamp() throws -> Date? {
+            try overrides.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
+        let previous = try stamp()
         if let source { try resolver.writeOverride(id: "row", source: source) } else { try resolver.removeOverride(id: "row") }
-        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: time)], ofItemAtPath: overrides.path)
+        if let previous, try stamp() == previous {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: time)], ofItemAtPath: overrides.path)
+        }
         RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
     }
 
