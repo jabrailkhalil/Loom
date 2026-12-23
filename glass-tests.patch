@@ -1,0 +1,32 @@
+--- a/Tests/LoomUIPortableTests/MetalGlassBatchLayoutTests.swift
++++ b/Tests/LoomUIPortableTests/MetalGlassBatchLayoutTests.swift
+@@ -72,6 +72,29 @@
+         XCTAssertEqual(whole.members.map(\.clip), [[0, 0, 60, 80], nil])
+     }
+ 
++    func testClippedOutputDoesNotInvalidateAnUnrelatedBackdrop() {
++        let lower = CGRect(x: 0, y: 0, width: 40, height: 40)
++        let upper = CGRect(x: 20, y: 0, width: 40, height: 40)
++        var layout = Layout()
++        XCTAssertTrue(add("lower", lower, to: &layout, clip: CGRect(x: 0, y: 0, width: 20, height: 40)))
++        XCTAssertTrue(add("upper", upper, to: &layout))
++        XCTAssertEqual(layout.members[1].below, [])
++
++        var capture = MetalGlassSharedCapture()
++        capture.add(0, of: layout, isStale: true)
++        capture.add(1, of: layout, isStale: false)
++        XCTAssertNil(capture.area)
++    }
++
++    func testBackdropReadsBeyondItsOwnOutputClip() {
++        let lower = CGRect(x: 0, y: 0, width: 40, height: 40)
++        let upper = CGRect(x: 20, y: 0, width: 40, height: 40)
++        var layout = Layout()
++        XCTAssertTrue(add("lower", lower, to: &layout, clip: CGRect(x: 0, y: 0, width: 20.5, height: 40)))
++        XCTAssertTrue(add("upper", upper, to: &layout, clip: CGRect(x: 50, y: 0, width: 10, height: 40)))
++        XCTAssertEqual(layout.members[1].below, [0])
++    }
++
+     private func area(_ canvases: [CGRect], stale: Set<Int>) -> [Int]? {
+         var layout = Layout(), capture = MetalGlassSharedCapture()
+         for (i, canvas) in canvases.enumerated() { XCTAssertTrue(add("\(i)", canvas, to: &layout)) }

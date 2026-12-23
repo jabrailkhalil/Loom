@@ -1,0 +1,39 @@
+name: Check portable clipping behavior
+on:
+  push:
+    branches: [verify/portable-clips-0d4118687b]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 0d4118687bcb5d0c1a9a3cb7d2be8dcfd2d02257
+          path: source
+          persist-credentials: false
+      - name: Install Swift signing keys
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        with:
+          swift-version: '6.2.3'
+      - name: Check existing behavior on clean main
+        run: |
+          cd source
+          test "$(git rev-parse HEAD)" = 0d4118687bcb5d0c1a9a3cb7d2be8dcfd2d02257
+          git diff --exit-code
+          swift test --filter 'MetalGlassBatchLayoutTests|MediaScrollGeometryTests' > "$RUNNER_TEMP/base.log" 2>&1 || { tail -100 "$RUNNER_TEMP/base.log"; exit 1; }
+          tail -20 "$RUNNER_TEMP/base.log"
+          grep -E 'Test Case .*MetalGlassBatchLayoutTests.*passed' "$RUNNER_TEMP/base.log"
+          grep -E 'Test Case .*MediaScrollGeometryTests.*passed' "$RUNNER_TEMP/base.log"
+      - name: Check lower clip and upper backdrop
+        run: bash compare.sh glass MetalGlassBatchLayoutTests testClippedOutputDoesNotInvalidateAnUnrelatedBackdrop testBackdropReadsBeyondItsOwnOutputClip
+      - name: Check touching scroll regions
+        if: ${{ !cancelled() }}
+        run: bash compare.sh media MediaScrollGeometryTests testEmptyVisibleRegionMapsToZeroMask

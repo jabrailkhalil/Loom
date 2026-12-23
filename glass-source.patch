@@ -1,0 +1,16 @@
+--- a/Sources/LoomUI/Portable/MetalGlassBatchLayout.swift
++++ b/Sources/LoomUI/Portable/MetalGlassBatchLayout.swift
+@@ -28,7 +28,12 @@
+             if !area.isNull { foreign.append(area) }
+             return false
+         }
+-        let below = members.indices.filter { members[$0].canvas.intersects(canvas) }
++        let below = members.indices.filter { index in
++            guard members[index].canvas.intersects(canvas) else { return false }
++            guard let clip = members[index].clip else { return true }
++            return max(clip[0], origin[0]) < min(clip[2], origin[0] + width)
++                && max(clip[1], origin[1]) < min(clip[3], origin[1] + height)
++        }
+         members.append(Member(glass: glass, canvas: canvas, origin: origin, width: width, height: height, below: below, clip: bounds))
+         return true
+     }

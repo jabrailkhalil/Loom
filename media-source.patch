@@ -1,0 +1,11 @@
+--- a/Sources/LoomCore/MediaScrollGeometry.swift
++++ b/Sources/LoomCore/MediaScrollGeometry.swift
+@@ -17,7 +17,7 @@
+ 
+     package func visibleClipMask(in bounds: CGRect) -> CGRect? {
+         guard let visible, !visible.contains(bounds) else { return nil }
+-        return visible.isNull ? .zero : visible
++        return visible.isNull || visible.isEmpty ? .zero : visible
+     }
+ }
+ 
