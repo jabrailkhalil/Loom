@@ -61,6 +61,7 @@ struct Access {
         var part: UInt32 = 0
         var role: Role
         var frame = CGRect.zero
+        var viewport = CGRect.infinite
         var label = ""
         var value = ""
         var help = ""
@@ -83,15 +84,26 @@ struct Access {
             return node
         }
 
-        func send() {
+        private var reportedFrame: CGRect {
+            let visible = frame.intersection(viewport)
+            guard !visible.isNull, !visible.isEmpty else { return .zero }
+            return element.style.accessibilityUnclippedFrame && screen?.runtime.trust == .app ? frame : visible
+        }
+
+        var hostNode: LoomAccessNode {
+            let frame = reportedFrame
             var flags = allowed.rawValue
             if !enabled { flags |= 1 }
             if let on { flags |= on ? 6 : 2 }
             if let selected { flags |= selected ? 24 : 8 }
             if range != nil { flags |= 1 << 8 }
             if focused { flags |= 1 << 10 }
-            loom_access_node(id, part, LoomAccessNode(x: Float(frame.minX), y: Float(frame.minY), w: Float(frame.width), h: Float(frame.height), role: role.rawValue, flags: flags,
-                                                      value: range?.value ?? 0, low: range?.low ?? 0, high: range?.high ?? 0), Self.clean(label), Self.clean(value), Self.clean(help))
+            return LoomAccessNode(x: Float(frame.minX), y: Float(frame.minY), w: Float(frame.width), h: Float(frame.height), role: role.rawValue, flags: flags,
+                                  value: range?.value ?? 0, low: range?.low ?? 0, high: range?.high ?? 0)
+        }
+
+        func send() {
+            loom_access_node(id, part, hostNode, Self.clean(label), Self.clean(value), Self.clean(help))
             for name in names { loom_access_action(Self.clean(name)) }
         }
 
@@ -118,6 +130,8 @@ struct Access {
     func nodes(_ root: Element) -> [Node] {
         var found: [Node] = []
         visit(root, &found)
+        let bounds = screen.placement.bounds(CGRect(origin: .zero, size: screen.size))
+        for i in found.indices { found[i].viewport = found[i].viewport.intersection(bounds) }
         prefix(&found)
         return found
     }
@@ -127,6 +141,10 @@ struct Access {
         if s.hidden || s.accessibilityRole == "none" || s.accessibilityRole == "sensitive" { return }
         let start = found.count
         defer {
+            if e.kind.isScroll, start < found.count {
+                let bounds = place(e).bounds(CGRect(origin: .zero, size: e.frame.size))
+                for i in start..<found.count { found[i].viewport = found[i].viewport.intersection(bounds) }
+            }
             if s.busy {
                 for i in start..<found.count { found[i] = found[i].waiting }
             }
