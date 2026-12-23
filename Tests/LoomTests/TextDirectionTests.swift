@@ -34,6 +34,21 @@ final class TextDirectionTests: XCTestCase {
         XCTAssertFalse(LoomTextDirection.isRightToLeft("\u{0661}\u{0662} more"))
     }
 
+    func testEditingLinesStartNewParagraphsAtHardBreaks() {
+        for separator in ["\n", "\r\n", "\r", "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let first = "a\u{1F600}" + separator
+            let second = "\u{05D0} b" + separator
+            let starts = [0, first.utf8.count, first.utf8.count + 3, first.utf8.count + second.utf8.count]
+            XCTAssertEqual(LoomTextDirection.lines(first + second + "c", starts: starts),
+                           [false, true, true, false], separator.debugDescription)
+        }
+    }
+
+    func testEmptyAndNeutralEditingParagraphsInheritDirection() {
+        let text = "\u{05D0}\r\n\r\n12\u{2029}abc\n"
+        XCTAssertEqual(LoomTextDirection.lines(text, starts: [0, 4, 6, 11, 15]), [true, true, true, false, false])
+    }
+
     func testTextPastTheLimitIsLeftToRight() throws {
         XCTAssertEqual(try rightToLeft(String(repeating: "\u{05D0}", count: 4096)), true)
         XCTAssertEqual(try rightToLeft(String(repeating: "\u{05D0}", count: 4097)), false)

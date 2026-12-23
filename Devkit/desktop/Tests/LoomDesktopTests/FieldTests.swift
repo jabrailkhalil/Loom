@@ -587,6 +587,19 @@ final class FieldTests: XCTestCase {
         }
     }
 
+    func testEditingBlockFollowsHardBreaks() throws {
+        let (screen, field) = try noteScreen("", ".lineLimit(4)")
+        let element = try XCTUnwrap(field.element)
+        let block = Field.block(element, screen.type, width: 280, text: "abc\r\n\u{05D0}\u{05D1}\u{2029}def")
+        XCTAssertEqual(block.lines, 3)
+        XCTAssertEqual(block.start(1), 5)
+        XCTAssertEqual(block.start(2), 12)
+        XCTAssertFalse(block.isRightToLeft(0))
+        XCTAssertTrue(block.isRightToLeft(1))
+        XCTAssertGreaterThan(block.lead(1, width: 280, align: .start), 140)
+        XCTAssertFalse(block.isRightToLeft(2))
+    }
+
     func testAParagraphStartsAtTheEdgeOfItsLanguageAndTheArrowsFollowIt() throws {
         try startTextSystem()
         let document = try LoomCompiler.compile("state note = \"\"\nVStack { TextField(\"Note\", text: $note).lineLimit(4).background(.surface).id(\"note\").frame(width: 160) }")
