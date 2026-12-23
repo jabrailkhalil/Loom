@@ -93,6 +93,10 @@ impl ActiveTouch {
                 self.samples[prev_idx].y = y;
                 return;
             }
+            let stale_after = self.samples[prev_idx].time_s + VELOCITY_STALE_GAP_S;
+            if time_s > stale_after.next_up() {
+                self.len = 0;
+            }
         }
         self.samples[self.head] = HistoryEntry { time_s, y };
         self.head = (self.head + 1) % MAX_SAMPLES;
@@ -526,6 +530,39 @@ mod tests {
                 dragged: true,
             }
         );
+    }
+
+    #[test]
+    fn release_in_the_velocity_window_still_expires_after_a_pause() {
+        let down = TouchSample { action: TouchAction::Down, pointer_id: 1, pointer_count: 1, x: 0.0, y: 200.0, time_s: 0.0 };
+        let mut tracker = TouchTracker::default();
+        tracker.process(down);
+        tracker.process(TouchSample { action: TouchAction::Move, y: 100.0, time_s: 0.020, ..down });
+        let release = tracker.process(TouchSample { action: TouchAction::Up, y: 100.0, time_s: 0.080, ..down });
+        assert!(matches!(release, TouchOutcome::Release { dragged: true, velocity_y, .. } if velocity_y == 0.0));
+    }
+
+    #[test]
+    fn reversing_after_a_pause_flings_in_the_new_direction() {
+        let down = TouchSample { action: TouchAction::Down, pointer_id: 1, pointer_count: 1, x: 0.0, y: 200.0, time_s: 0.0 };
+        let mut tracker = TouchTracker::default();
+        tracker.process(down);
+        tracker.process(TouchSample { action: TouchAction::Move, y: 100.0, time_s: 0.020, ..down });
+        let moved = tracker.process(TouchSample { action: TouchAction::Move, y: 110.0, time_s: 0.080, ..down });
+        assert!(matches!(moved, TouchOutcome::Scroll { dy, velocity_y, .. } if dy == 10.0 && velocity_y == 0.0));
+        let release = tracker.process(TouchSample { action: TouchAction::Up, y: 120.0, time_s: 0.090, ..down });
+        assert!(matches!(release, TouchOutcome::Release { final_dy, velocity_y, .. }
+            if final_dy == 10.0 && (velocity_y - 1000.0).abs() < 0.01));
+    }
+
+    #[test]
+    fn continuous_motion_can_span_more_than_the_stale_gap() {
+        let down = TouchSample { action: TouchAction::Down, pointer_id: 1, pointer_count: 1, x: 0.0, y: 200.0, time_s: 0.0 };
+        let mut tracker = TouchTracker::default();
+        tracker.process(down);
+        tracker.process(TouchSample { action: TouchAction::Move, y: 188.0, time_s: 12_000_000.0 * 1e-9, ..down });
+        let release = tracker.process(TouchSample { action: TouchAction::Up, y: 138.0, time_s: 62_000_000.0 * 1e-9, ..down });
+        assert!(matches!(release, TouchOutcome::Release { velocity_y, .. } if (velocity_y + 1000.0).abs() < 0.01));
     }
 
     #[test]
