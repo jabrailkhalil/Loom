@@ -1,0 +1,43 @@
+name: Check GPUI regression fixtures on unmodified Loom
+on:
+  push:
+    branches: [validation/loom-fixtures-538-2ec4a385]
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: macos-15
+    timeout-minutes: 110
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          path: loom
+          ref: 2ec4a385a121d8a1485df19ffc0f405af89149ca
+          persist-credentials: false
+      - name: Apply only the text regression test
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "2ec4a385a121d8a1485df19ffc0f405af89149ca"
+          git apply --whitespace=error ../inputs.diff
+          git diff --check
+          test "$(git diff --name-only)" = "Devkit/gpui/src/v2/tests.rs"
+          git diff | bash scripts/unsafe-diff.sh -
+          if test -d /Applications/Xcode_26.2.app; then
+            export DEVELOPER_DIR=/Applications/Xcode_26.2.app/Contents/Developer
+            echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          fi
+          xcrun -f metal || xcodebuild -downloadComponent MetalToolchain
+      - name: Run release tests on the unmodified renderer
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          bash Devkit/gpui/build.sh
+          cd Devkit/gpui
+          cargo test --release --locked --lib 2>&1 | tee "$RUNNER_TEMP/results"
+          grep -q 'draw_only_text_frames_match_registered_frames .* ok' "$RUNNER_TEMP/results"
