@@ -1,0 +1,45 @@
+name: Check selection and composition on a settled search layout
+on:
+  push:
+    branches: [validation/loom-ime-slide-2ec4a385]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          path: loom
+          ref: 2ec4a385a121d8a1485df19ffc0f405af89149ca
+          persist-credentials: false
+      - name: Fetch the unmodified Linux build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/jabrailkhalil/Loom/actions/artifacts/17658820995/zip > linux.zip
+          echo "f5545e093ac98212cf4af28f1e44175a4960b77a1374e7e0335d410193079f21  linux.zip" | sha256sum -c -
+      - name: Verify all assertions at the final position after the search slide
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "2ec4a385a121d8a1485df19ffc0f405af89149ca"
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config
+          git apply --whitespace=error ../inputs.diff
+          git diff --check
+          test "$(git diff --name-only)" = "Devkit/desktop/Tests/ime/check.py"
+          git diff | bash scripts/unsafe-diff.sh -
+          cd Devkit/desktop
+          unzip -q ../../../linux.zip -d dist
+          tar xzf dist/LoomDesktop.tar.gz -C dist
+          python3 Tests/ime/check.py replay dist/LoomDesktop 2>&1 | tee "$RUNNER_TEMP/menu.log"
+          grep -F 'same menu copy and paste "hellohello world world" 16 16' "$RUNNER_TEMP/menu.log"
+          grep -F 'same menu click outside "hello! world" 6 6' "$RUNNER_TEMP/menu.log"
