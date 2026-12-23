@@ -1,4 +1,5 @@
 @testable import LoomDesktop
+import CLoomHost
 import LoomCompiler
 import XCTest
 
@@ -6,8 +7,8 @@ final class AccessTests: XCTestCase {
     private let size = CGSize(width: 300, height: 200)
     private var events: [String] = []
 
-    private func open(_ source: String) throws -> Screen {
-        let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:])
+    private func open(_ source: String, rightToLeft: Bool = false) throws -> Screen {
+        let screen = try Screen(document: LoomCompiler.compile(source), title: "", size: size, state: [:], rightToLeft: rightToLeft)
         screen.emitted = { name, args in
             self.events.append(([name] + args.map(\.text)).joined(separator: " "))
             return true
@@ -75,6 +76,30 @@ final class AccessTests: XCTestCase {
         XCTAssertEqual(nodes[3].value, "12")
     }
 
+    func testPagerDoesNotOfferOrEditAnInactiveField() throws {
+        let screen = try open("""
+        state page = 0
+        state name = "Ann"
+        Pager(selection: $page) {
+            VStack { TextField("First", text: $name) }
+            VStack { TextField("Second") }
+        }
+        """)
+        XCTAssertEqual(screen.accessNodes().map(\.label), ["First"])
+        let first = try XCTUnwrap(screen.accessNodes().first { $0.label == "First" })
+        screen.change(0) { $0.set("page", .int(1)) }
+        screen.frame(size, scale: 1, time: 1)
+        XCTAssertEqual(screen.accessNodes().map(\.label), ["Second"])
+        screen.perform(first, .focus, value: .nan, text: "")
+        XCTAssertFalse(screen.editing)
+        try perform(screen, "Second", .focus)
+        screen.perform(first, .edit, value: .nan, text: "Bob")
+        XCTAssertEqual(screen.accessNodes().first(where: \.focused)?.label, "Second")
+        screen.change(0) { $0.set("page", .int(0)) }
+        screen.frame(size, scale: 1, time: 2)
+        XCTAssertEqual(screen.accessNodes().first?.value, "Ann")
+    }
+
     func testControlsReportAndTakeValues() throws {
         let screen = try open("""
         state volume = 40
@@ -109,6 +134,31 @@ final class AccessTests: XCTestCase {
         for _ in 0..<3 { screen.perform(node, .increment, value: .nan, text: "") }
         screen.perform(node, .decrement, value: .nan, text: "")
         XCTAssertEqual(events, ["changed 1", "changed 2", "changed 1"])
+    }
+
+    func testASliderWithoutAStepMovesByATwentiethOfItsRange() throws {
+        let screen = try open("""
+        state volume = 40
+        VStack {
+            Slider(value: $volume, min: 0, max: 100).accessibilityLabel("Volume")
+            Slider(0, min: -100, max: 100).accessibilityLabel("Balance").onChange { emit("balance", newValue) }
+        }
+        """)
+        try perform(screen, "Volume", .increment)
+        XCTAssertEqual(screen.accessNodes()[0].range?.value, 45)
+        for _ in 0..<2 { try perform(screen, "Volume", .decrement) }
+        XCTAssertEqual(screen.accessNodes()[0].range?.value, 35)
+        try perform(screen, "Balance", .increment)
+        try perform(screen, "Balance", .decrement)
+        XCTAssertEqual(events, ["balance 10", "balance -10"])
+    }
+
+    func testAStepSliderThatCannotChangeOnlyReadsItsStep() throws {
+        let screen = try open("StepSlider(value: 1, steps: [\"S\", \"M\", \"L\"]).accessibilityLabel(\"Size\")")
+        let node = try XCTUnwrap(screen.accessNodes().first)
+        XCTAssertEqual(node.label, "Size")
+        XCTAssertEqual(node.value, "M")
+        XCTAssertEqual(node.allowed, .reveal)
     }
 
     func testDisabledTextLinkRejectsAccessibilityPresses() throws {
@@ -169,6 +219,52 @@ final class AccessTests: XCTestCase {
         XCTAssertEqual(events, ["step 1"])
     }
 
+    func testShowMenuOnASegmentOpensTheMenuForThatSegment() throws {
+        let screen = try open("""
+        VStack(spacing: 0) {
+            Segments(titles: ["All", "Missed", "Outgoing"], selected: 0).frame(width: 300, height: 100)
+                .onMenu { emit("calls", segment, x, y, rootX, rootY) }
+            Segments(titles: ["Day", "Auto", "Night"], selected: 0).frame(width: 300, height: 100).layoutDirection(.leftToRight)
+                .onMenu { emit("theme", segment, x, y, rootX, rootY) }
+        }
+        """, rightToLeft: true)
+        for node in screen.accessNodes() where node.allowed.contains(.menu) { screen.perform(node, .menu, value: .nan, text: "") }
+        XCTAssertEqual(events, [
+            "calls 0 248 50 248 50", "calls 1 150 50 150 50", "calls 2 52 50 52 50",
+            "theme 0 52 50 52 150", "theme 1 150 50 150 150", "theme 2 248 50 248 150",
+        ])
+    }
+
+    func testShowMenuOnAnotherViewReportsItsMiddleAndNoSegment() throws {
+        let screen = try open("""
+        VStack(spacing: 0) {
+            Rect().frame(width: 300, height: 120)
+            Rect().frame(width: 300, height: 80).accessibility("Photo", role: "button").onMenu { emit("menu", segment, x, y, rootX, rootY) }
+        }
+        """)
+        try perform(screen, "Photo", .menu)
+        XCTAssertEqual(events, ["menu -1 150 40 150 160"])
+    }
+
+    func testDisabledAndRemovedSegmentsRefuseShowMenu() throws {
+        let screen = try open("""
+        state titles = ["All", "Missed"]
+        state off = false
+        Segments(titles: titles, selected: 0).disabled(off).onMenu { emit("menu", segment) }
+        """)
+        let nodes = screen.accessNodes()
+        screen.change(0) { $0.set("titles", .list([.string("All")])) }
+        screen.frame(size, scale: 1, time: 1)
+        for node in nodes { screen.perform(node, .menu, value: .nan, text: "") }
+        XCTAssertEqual(events, ["menu 0"])
+
+        screen.change(0) { $0.set("off", .bool(true)) }
+        screen.frame(size, scale: 1, time: 2)
+        XCTAssertEqual(screen.accessNodes().map(\.allowed), [.reveal])
+        try perform(screen, "All", .menu)
+        XCTAssertEqual(events, ["menu 0"])
+    }
+
     func testRevealScrollsToTheView() throws {
         let screen = try open("""
         ScrollView { VStack { Rect().frame(width: 10, height: 500); Text("Row").frame(width: 80, height: 40); Rect().frame(width: 10, height: 500) } }
@@ -176,6 +272,69 @@ final class AccessTests: XCTestCase {
         try perform(screen, "Row", .reveal)
         let node = try XCTUnwrap(screen.accessNodes().first { $0.label == "Row" })
         XCTAssertTrue(CGRect(origin: .zero, size: size).contains(node.frame))
+    }
+
+    func testRevealKeepsTheViewInsideTheContentInsets() throws {
+        let screen = try open("""
+        ScrollView { VStack(spacing: 0) { for i in range(20) { Text("Row \\(i)").frame(width: 80, height: i == 15 ? 120 : 40) } } }.contentInsets(top: 60, bottom: 50).fillWidth().fillHeight()
+        """)
+        func frame(_ label: String) throws -> CGRect { try XCTUnwrap(screen.accessNodes().first { $0.label == label }).frame }
+        try perform(screen, "Row 10", .reveal)
+        XCTAssertEqual(try frame("Row 10").maxY, 150)
+        try perform(screen, "Row 9", .reveal)
+        XCTAssertEqual(try frame("Row 10").maxY, 150)
+        try perform(screen, "Row 3", .reveal)
+        XCTAssertEqual(try frame("Row 3").minY, 60)
+        try perform(screen, "Row 15", .reveal)
+        XCTAssertEqual(try frame("Row 15").minY, 60)
+        try perform(screen, "Row 0", .reveal)
+        XCTAssertEqual(try frame("Row 0").minY, 60)
+        try perform(screen, "Row 19", .reveal)
+        XCTAssertEqual(try frame("Row 19").maxY, 150)
+    }
+
+    func testTabKeepsTheFieldInsideTheContentInsets() throws {
+        let screen = try open("""
+        ScrollView { VStack(spacing: 0) { TextField("First").frame(height: 40); Rect().frame(width: 10, height: 300); TextField("Last").frame(height: 40); Rect().frame(width: 10, height: 300) } }.contentInsets(bottom: 50).fillWidth().fillHeight()
+        """)
+        for _ in 0..<2 {
+            screen.key("tab", modifiers: 0)
+            screen.frame(size, scale: 1, time: 0)
+        }
+        let field = try XCTUnwrap(screen.accessNodes().first { $0.focused })
+        XCTAssertEqual(field.label, "Last")
+        XCTAssertEqual(field.frame.maxY, 150)
+    }
+
+    func testRevealShowsALinkInsideTheContentInsets() throws {
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: image) }
+        let captured = loom_host_capture(image.path, 96, 96, 1, { _, _, _, _ in },
+                                         { _, _, _, _, _, _ in }, { _, _, _, _, _ in }, { _, _, _ in }, { _ in false })
+        guard captured else { return XCTFail("Could not initialize the desktop text system") }
+        let screen = try open("""
+        ScrollView { VStack(spacing: 0) { Text(spans: [["text": "Read the "], ["text": "rules", "link": "https://example.com/rules"]]).frame(width: 300, height: 200); Rect().frame(width: 10, height: 500) } }.contentInsets(top: 130).fillWidth().fillHeight()
+        """)
+        func link() throws -> CGRect { try XCTUnwrap(screen.accessNodes().first { $0.label == "rules" }).frame }
+        XCTAssertGreaterThan(try link().maxY, 210)
+        try perform(screen, "rules", .reveal)
+        XCTAssertEqual(try link().maxY, 200, accuracy: 0.01)
+    }
+
+    func testRevealMovesAScaledScrollViewByItsOwnPoints() throws {
+        let screen = try open("""
+        ZStack { ScrollView { VStack(spacing: 0) { for i in range(20) { Text("Row \\(i)").frame(width: 80, height: 20) } } }.contentInsets(bottom: 50).frame(width: 100, height: 100).scale(2) }.fillWidth().fillHeight()
+        """)
+        try perform(screen, "Row 10", .reveal)
+        XCTAssertEqual(try XCTUnwrap(screen.accessNodes().first { $0.label == "Row 10" }).frame.maxY, 100, accuracy: 0.01)
+    }
+
+    func testRevealUsesTheWholeViewWhenTheContentInsetsLeaveNoRoom() throws {
+        let screen = try open("""
+        ScrollView { VStack(spacing: 0) { for i in range(20) { Text("Row \\(i)").frame(width: 80, height: 40) } } }.contentInsets(top: 220).fillWidth().fillHeight()
+        """)
+        try perform(screen, "Row 0", .reveal)
+        XCTAssertEqual(try XCTUnwrap(screen.accessNodes().first { $0.label == "Row 0" }).frame.maxY, 200)
     }
 
     func testAnEmbeddedScreenIsReadInPlace() throws {

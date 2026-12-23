@@ -83,7 +83,7 @@ final class ProgressTests: XCTestCase {
         XCTAssertTrue(fading.repeatDuration.isFinite)
         l.tick(at: l.horizon)
         XCTAssertNil(l.arc.animation(forKey: "rotation"))
-        XCTAssertNil(l.appliedRotation)
+        XCTAssertNil(l.spin.shown)
         XCTAssertEqual(v.frameClock?.subscriberCount ?? 0, 0)
         v.runtime.set("s", .string("fetching"))
         v.updateNow()
@@ -160,6 +160,28 @@ final class ProgressTests: XCTestCase {
         v.updateNow()
         XCTAssertNil(l.model.ring.progressTrack)
         XCTAssertEqual(l.model.ring.displayedProgress, 0.7, accuracy: 0.0001)
+    }
+
+    func testReducedMotionKeepsAGlyphChangeStillAcrossARelayout() throws {
+        let previous = RadialProgressLayer.reduceMotion
+        RadialProgressLayer.reduceMotion = { true }
+        defer { RadialProgressLayer.reduceMotion = previous }
+        let v = try view("""
+        state s = "play"
+        state tint = "#ffffff"
+        ZStack { RadialProgress(s).frame(width: 40, height: 40).color(tint).id("r") }
+        """)
+        let l = try XCTUnwrap(v.element(id: "r")?.renderObject as? RadialProgressLayer)
+        v.runtime.set("s", .string("success"))
+        v.updateNow()
+        v.runtime.set("tint", .string("#ff0000"))
+        v.updateNow()
+        let swap = try XCTUnwrap(l.model.swapTrack)
+        l.draw(at: swap.start + swap.duration / 2)
+        guard case let .body(key, _, _)? = l.body.part else { return XCTFail("no body picture") }
+        XCTAssertNotNil(key.old)
+        XCTAssertEqual(key.scale, 1)
+        XCTAssertEqual(key.oldScale, 1)
     }
 
     func testRadialProgressCanFinishRingFadeWhenProgressChanges() throws {
@@ -265,6 +287,21 @@ final class ProgressTests: XCTestCase {
         XCTAssertEqual(l.shape.strokeEnd, 0.5)
     }
 
+    func testAReusedInfiniteProgressFillsFromEmpty() throws {
+        let v = try view("""
+        state p = 0.9
+        ZStack { InfiniteProgress(p, lineWidth: 2).frame(width: 30, height: 30).id("i") }
+        """)
+        let l = try XCTUnwrap(v.element(id: "i")?.renderObject as? InfiniteProgressLayer)
+        XCTAssertEqual(l.shape.strokeEnd, 0.9)
+        l.reset()
+        v.runtime.set("p", .double(0.2))
+        v.updateNow()
+        let a = try XCTUnwrap(l.shape.animation(forKey: "progressDeterminate") as? CABasicAnimation)
+        XCTAssertEqual(a.fromValue as? Double, 0)
+        XCTAssertEqual(a.toValue as? Double, 0.2)
+    }
+
     func testLinearPlaybackResumesWhenTheViewReturnsToAWindow() throws {
         let v = try view("""
         ZStack { Slider(0.1, min: 0, max: 1, lineWidth: 4).linear(["round": true]).playback(["duration": 1000, "offset": 100]).frame(width: 200, height: 20).id("s") }
@@ -281,6 +318,32 @@ final class ProgressTests: XCTestCase {
         XCTAssertGreaterThan(a.beginTime, 0)
         window.contentView = nil
         window.close()
+    }
+
+    func testLinearPlaybackWithoutABeginKeepsItsStartWhenTheWidthChanges() throws {
+        let bar = LoomLinearBar()
+        var time: CFTimeInterval = 1000
+        bar.now = { time }
+        bar.motion(playback: .record(["duration": .double(30)]), fraction: 0, lineWidth: 4, bounds: CGRect(x: 0, y: 0, width: 200, height: 20), scale: 1, curve: nil)
+        time += 10
+        bar.layout(bounds: CGRect(x: 0, y: 0, width: 300, height: 20), scale: 1)
+        let progress = try XCTUnwrap(bar.container.sublayers?.last)
+        let a = try XCTUnwrap(progress.animation(forKey: LoomLinearBar.widthKey) as? CABasicAnimation)
+        XCTAssertEqual(a.beginTime, 1000)
+    }
+
+    func testLinearPlaybackWithoutABeginDoesNotRunAgainAfterItsEnd() throws {
+        let bar = LoomLinearBar()
+        var time: CFTimeInterval = 1000
+        bar.now = { time }
+        let bounds = CGRect(x: 0, y: 0, width: 200, height: 20)
+        for (elapsed, fraction) in [(0, 0), (31, 0.9), (32, 1)] as [(CFTimeInterval, CGFloat)] {
+            time = 1000 + elapsed
+            bar.motion(playback: .record(["duration": .double(30)]), fraction: fraction, lineWidth: 4, bounds: bounds, scale: 1, curve: nil)
+        }
+        let progress = try XCTUnwrap(bar.container.sublayers?.last)
+        XCTAssertNil(progress.animation(forKey: LoomLinearBar.widthKey))
+        XCTAssertFalse(bar.isPlaying)
     }
 
     func testProgressLayersAreReleased() throws {

@@ -106,7 +106,7 @@ A bare percentage such as `frame(width: 50%, height: 20)` also works. A comment 
 
     HStack(spacing: 0) { Rect().fill(.accent).grow(0.25); Rect().fill(.card).grow(0.75) }.frame(height: 8)
 
-`fillWidth()` and `fillHeight()` set the maximum to infinity. `grow(n)` takes the free space in a stack, weighted by real numbers: `grow(0.25)` and `grow(0.75)` split 400 pt into 100 and 300.
+`fillWidth()` and `fillHeight()` set the maximum to infinity; `fillWidth(alignment: .leading)` also places the content of a stack in the wider frame. `grow(n)` takes the free space in a stack, weighted by real numbers: `grow(0.25)` and `grow(0.75)` split 400 pt into 100 and 300.
 - Inside a `ScrollView`, a direct child with `fillHeight()` is at least as tall as the viewport below its top; inside a horizontal one it takes the strip's height.
 - A `ZStack` child with `fillWidth()` / `fillHeight()` takes the stack's whole width or height, also when the stack is sized by its other children.
 
@@ -127,6 +127,8 @@ A bare percentage such as `frame(width: 50%, height: 20)` also works. A comment 
 ### align
 
 `align(.leading)` (`alignment`) for a stack's cross axis. `HStack(alignment: .firstBaseline)` lines up the first text baseline of every child, including the text inside a one-line `TextField`, so a label and the field it introduces share a baseline at any font size; a view without text uses its bottom edge.
+
+A view that takes its height from the row, such as a `Divider` or a `fillHeight()` bar, spans the row.
 
 A one-line `TextField` stays aligned with its label when its top and bottom margins differ.
 

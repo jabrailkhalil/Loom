@@ -466,7 +466,7 @@ public enum LoomDocCatalog {
                 }
                 let declRange = NSRange(location: startOffset, length: max(1, min(bodyEnd, ns.length) - startOffset))
                 let rawSnippet = declRange.location + declRange.length <= ns.length ? ns.substring(with: declRange) : ""
-                let snippetLines = rawSnippet.components(separatedBy: "\n")
+                let snippetLines = Array(LoomDocText.markdownLines(rawSnippet))
                 let snippet = snippetLines.count > 12 ? snippetLines.prefix(12).joined(separator: "\n") + "\n    …" : rawSnippet
                 let docBody = docs[name] ?? "\(input.host) prelude component."
                 let paramSig = params.map(\.displayLabel).joined(separator: ", ")
@@ -774,12 +774,14 @@ public enum LoomDocCatalog {
         Spec("Panel3D", "Panel3D(mode?: .layers|.texture, width?: number, depth?: .auto|.front|.back, bevel?: number, shade?: number) { views }", [p("mode", ".layers|.texture", defaultValue: ".layers", optional: true), p("width", "number", optional: true), p("depth", ".auto|.front|.back", optional: true), p("bevel", "number", optional: true), p("shade", "number", defaultValue: "1", optional: true)], summary: "Places interactive 2D Loom views inside a 3D scene.", example: "Panel3D(width: 3) { Text(\"HUD\").padding(8) }", section: "3D"),
     ]
 
+    static let valueLabels: [String: String] = Dictionary(uniqueKeysWithValues: modifierSpecs.compactMap { spec in spec.params.first.map { (spec.name, $0.name) } })
+
     private static let modifierSpecs: [Spec] = [
         Spec("padding", ".padding(all?: number, h?: number, v?: number, top?: number, bottom?: number, leading?: number, trailing?: number)", [p("all", "number", optional: true), p("h", "number", optional: true), p("v", "number", optional: true), p("top", "number", optional: true), p("bottom", "number", optional: true), p("leading", "number", optional: true), p("trailing", "number", optional: true)], summary: "Adds space inside the view's frame.", example: "Text(\"Hi\").padding(h: 12, v: 8)", section: "Layout"),
         Spec("margin", ".margin(all?: number, h?: number, v?: number, top?: number, bottom?: number, leading?: number, trailing?: number)", [p("all", "number", optional: true), p("h", "number", optional: true), p("v", "number", optional: true), p("top", "number", optional: true), p("bottom", "number", optional: true), p("leading", "number", optional: true), p("trailing", "number", optional: true)], summary: "Adds outer spacing outside the view's frame and background.", example: "Card { ... }.margin(h: 20)", section: "Layout"),
         Spec("frame", ".frame(width?: number, height?: number, minWidth?: number, maxWidth?: number, minHeight?: number, maxHeight?: number)", [p("width", "number", optional: true), p("height", "number", optional: true), p("minWidth", "number", optional: true), p("maxWidth", "number", optional: true), p("minHeight", "number", optional: true), p("maxHeight", "number", optional: true)], summary: "Constrains the view's width and height (supports percentages like 50%).", example: "Image(\"next\").frame(width: 24, height: 24)", section: "Layout"),
-        Spec("fillWidth", ".fillWidth()", [], summary: "Expands the view to fill all available horizontal space.", example: "VStack { ... }.fillWidth()", insert: "fillWidth()", section: "Layout"),
-        Spec("fillHeight", ".fillHeight()", [], summary: "Expands the view to fill all available vertical space.", example: "VStack { ... }.fillHeight()", insert: "fillHeight()", section: "Layout"),
+        Spec("fillWidth", ".fillWidth(alignment?: Alignment)", [p("alignment", "Alignment", optional: true)], summary: "Expands the view to fill all available horizontal space.", example: "VStack { ... }.fillWidth()", insert: "fillWidth()", section: "Layout"),
+        Spec("fillHeight", ".fillHeight(alignment?: Alignment)", [p("alignment", "Alignment", optional: true)], summary: "Expands the view to fill all available vertical space.", example: "VStack { ... }.fillHeight()", insert: "fillHeight()", section: "Layout"),
         Spec("grow", ".grow(weight?: number)", [p("weight", "number", defaultValue: "1", optional: true)], summary: "Takes proportional free space inside a stack.", example: "Text(title).grow()", section: "Layout"),
         Spec("align", ".align(alignment: Alignment)", [p("alignment", "Alignment")], summary: "Sets cross-axis alignment on a stack.", example: "VStack { ... }.align(.leading)", section: "Layout"),
         Spec("alignSelf", ".alignSelf(alignment: Alignment)", [p("alignment", "Alignment")], summary: "Overrides the parent stack's alignment for this child only.", example: "Text(time).alignSelf(.trailing)", section: "Layout"),
@@ -1082,7 +1084,7 @@ public enum LoomDocCatalog {
                 }
             }
             var heading = ""
-            for line in markdown.components(separatedBy: "\n") {
+            for line in LoomDocText.markdownLines(markdown) {
                 if line.hasPrefix("#") { heading = line.drop { $0 == "#" }.trimmingCharacters(in: .whitespaces) }
                 guard line.hasPrefix("- `") else { continue }
                 let body = String(line.dropFirst(2))
@@ -1115,7 +1117,7 @@ public enum LoomDocCatalog {
 
     static func parsePreludeTable(_ markdown: String) -> [String: String] {
         var result: [String: String] = [:]
-        for line in markdown.components(separatedBy: "\n") where line.hasPrefix("| `") {
+        for line in LoomDocText.markdownLines(markdown) where line.hasPrefix("| `") {
             let cols = splitTableRow(line)
             guard cols.count >= 3 else { continue }
             let names = extractBacktickIdentifiers(cols[1])

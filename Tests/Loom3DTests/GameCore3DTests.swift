@@ -222,6 +222,19 @@ final class GameCore3DTests: XCTestCase {
         XCTAssertEqual(v.runtime.value(of: "arrived"), .string(""))
     }
 
+    func testNavigateToAnUnreachablePointStopsTheWalk() throws {
+        let (_, p) = try make(GameCore3DTests.level)
+        for _ in 0..<60 { p.tick(1 / 60) }
+        p.perform("g3d.navigate", [.string("hero"), .double(9), .double(0), .double(2), .double(4)])
+        for _ in 0..<30 { p.tick(1 / 60) }
+        p.perform("g3d.navigate", [.string("hero"), .double(0), .double(0), .double(12), .double(4)])
+        for _ in 0..<30 { p.tick(1 / 60) }
+        let stopped = pos(p, "hero")
+        for _ in 0..<60 { p.tick(1 / 60) }
+        XCTAssertEqual(pos(p, "hero").x, stopped.x, accuracy: 0.05)
+        XCTAssertEqual(pos(p, "hero").z, stopped.z, accuracy: 0.05)
+    }
+
     func testCompilerRejectsBad3DGameSyntax() {
         let bad = [
             "import g3d\nScene3D(camera: .follow(\"a\", wobble: 1)) { }",
@@ -229,6 +242,24 @@ final class GameCore3DTests: XCTestCase {
             "import g3d\nScene3D { Mesh(.box).body3d(.dynamic, layers: \"a\") }",
         ]
         for src in bad { XCTAssertThrowsError(try LoomCompiler.compile(src), src) }
+    }
+
+    func testNavmeshFollowsAMeshThatChangesItsShape() throws {
+        let (v, p) = try make("""
+        import g3d
+        state tall = true
+        Scene3D(gravity: [0, -9.81, 0]) {
+            if tall { Mesh(.box).size([6, 2, 6]).navmesh() } else { Mesh(.plane).size([6, 2, 6]).navmesh() }
+        }.frame(height: 300)
+        """)
+        func height() -> Double? {
+            p.query("g3d.navNearest", [.double(0), .double(3), .double(0)]).asList?.compactMap { $0.asDouble }.dropFirst().first
+        }
+        XCTAssertEqual(try XCTUnwrap(height()), 1, accuracy: 0.01)
+        v.runtime.set("tall", .bool(false))
+        v.updateNow()
+        p.scene.update()
+        XCTAssertEqual(try XCTUnwrap(height()), 0, accuracy: 0.01)
     }
 }
 

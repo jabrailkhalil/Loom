@@ -123,7 +123,25 @@ impl Media {
             if starts.len() >= MAX_FRAMES || pixels.len() + size.bytes > MAX_OUTPUT {
                 return None;
             }
-            let frame = frame.ok()?;
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(image::ImageError::IoError(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof && !starts.is_empty() =>
+                {
+                    break;
+                }
+                Err(image::ImageError::Decoding(error))
+                    if error.format_hint()
+                        == image::error::ImageFormatHint::Exact(ImageFormat::Gif)
+                        && std::error::Error::source(&error).is_some_and(|source| {
+                            source.to_string() == "Unexpected End of File"
+                        })
+                        && !starts.is_empty() =>
+                {
+                    break;
+                }
+                Err(_) => return None,
+            };
             let (num, den) = frame.delay().numer_denom_ms();
             starts.push(duration);
             duration += (u64::from(num) * 1000 / u64::from(den)).max(10_000);
@@ -188,6 +206,13 @@ impl Media {
             duration,
             source: Source::Sticker(Arc::new(comp)),
         })
+    }
+
+    fn duration_seconds(&self) -> f64 {
+        match &self.source {
+            Source::Pixels(_) => self.duration as f64 / SECOND as f64,
+            Source::Sticker(comp) => self.starts.len() as f64 / f64::from(comp.frame_rate),
+        }
     }
 
     fn render(&self, seconds: f64, out: &mut [u8]) -> Option<()> {
@@ -295,25 +320,51 @@ pub fn loom_media_frame_count(id: u64) -> u32 {
 
 #[ffi_export]
 pub fn loom_media_duration(id: u64) -> f64 {
-    get(id).map_or(0.0, |m| m.duration as f64 / SECOND as f64)
+    get(id).map_or(0.0, |m| m.duration_seconds())
 }
 
 #[ffi_export]
 pub fn loom_media_clock(id: u64, elapsed_seconds: f64, repeat: bool) -> f64 {
-    let duration = loom_media_duration(id);
-    if duration == 0.0 || !elapsed_seconds.is_finite() || elapsed_seconds <= 0.0 {
+    let Some(media) = get(id) else {
+        return 0.0;
+    };
+    if media.duration == 0 || !elapsed_seconds.is_finite() || elapsed_seconds <= 0.0 {
         return 0.0;
     }
+    let duration = media.duration_seconds();
     if !repeat {
         return elapsed_seconds.min(duration);
     }
-    let position = ((elapsed_seconds % duration) * SECOND as f64).round();
-    (position / SECOND as f64) % duration
+    let position = ((elapsed_seconds % duration) * SECOND as f64).round() as u64;
+    (position % media.duration) as f64 / SECOND as f64
 }
 
 pub fn loom_media_frame_at(id: u64, seconds: f64, mut rgba: slice::Mut<'_, u8>) -> bool {
     catch_unwind(AssertUnwindSafe(|| get(id)?.render(seconds, &mut rgba)))
         .is_ok_and(|result| result.is_some())
+}
+
+pub fn loom_media_take_still(id: u64) -> Option<(u32, u32, Vec<u8>)> {
+    let mut registry = REGISTRY.lock().ok()?;
+    let still = registry
+        .items
+        .get(&id)
+        .is_some_and(|m| m.duration == 0 && matches!(m.source, Source::Pixels(_)));
+    if !still {
+        return None;
+    }
+    let media = registry.items.remove(&id)?;
+    drop(registry);
+    let Size { width, height, .. } = media.size;
+    let pixels = match Arc::try_unwrap(media) {
+        Ok(Media { source: Source::Pixels(pixels), .. }) => pixels,
+        Ok(_) => return None,
+        Err(shared) => match &shared.source {
+            Source::Pixels(pixels) => pixels.clone(),
+            Source::Sticker(_) => return None,
+        },
+    };
+    Some((width, height, pixels))
 }
 
 #[ffi_export(rename = "loom_media_open_path")]

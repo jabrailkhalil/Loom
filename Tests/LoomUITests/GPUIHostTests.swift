@@ -28,9 +28,9 @@ private final class FrameWatcher: ValueTransformer {
     override func transformedValue(_ value: Any?) -> Any? {
         guard let call = value as? [Any], let name = call.first as? String else { return nil }
         if name == "submit" {
-            let data = call[2] as AnyObject
-            frame = data
-            sizes.append((data as? Data)?.count ?? 0)
+            let parts = call[2] as? [NSData] ?? []
+            frame = parts.max { $0.length < $1.length }
+            sizes.append(parts.reduce(0) { $0 + $1.length })
         }
         if name == "ready" { return NSNumber(value: ready) }
         return name == "create" ? NSNumber(value: UInt64(7)) : NSNumber(value: true)
@@ -117,6 +117,64 @@ final class GPUIHostTests: XCTestCase {
         window.close()
         XCTAssertEqual(renderer.count("destroy"), 1)
         XCTAssertNil(root.mask)
+    }
+
+    func testClosingARetainedWindowReleasesTheMirrorUntilItReopens() throws {
+        _ = NSApplication.shared
+        let before = (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible, GPUIMirror.makeHook)
+        let renderer = RecordingRenderer()
+        var mirrors = 0
+        LoomGPUIRenderer.shared = renderer
+        LoomGPUIHost.enabled = true
+        LoomFrameClock.assumeVisible = true
+        GPUIMirror.makeHook = {
+            mirrors += 1
+            return before.3()
+        }
+        defer {
+            (LoomGPUIRenderer.shared, LoomGPUIHost.enabled, LoomFrameClock.assumeVisible, GPUIMirror.makeHook) = before
+        }
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        content.wantsLayer = true
+        func open() {
+            window.orderFrontRegardless()
+            content.superview?.wantsLayer = true
+            content.superview?.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            LoomGPUIHost.attach(window)
+        }
+        open()
+        let surface = try XCTUnwrap(LoomGPUIHost.surface(for: window))
+        surface.pass()
+        XCTAssertTrue(surface.showsFrames)
+        XCTAssertTrue(surface.keepsClock)
+        weak var mirror = surface.backend?.mirror
+        XCTAssertNotNil(mirror)
+        let initial = mirrors
+        XCTAssertGreaterThan(initial, 0)
+        window.close()
+        XCTAssertFalse(surface.showsFrames)
+        XCTAssertFalse(surface.keepsClock)
+        XCTAssertNil(mirror)
+        XCTAssertEqual(mirrors, initial)
+        surface.release()
+        surface.pass(at: 2)
+        XCTAssertEqual(mirrors, initial)
+        XCTAssertEqual(renderer.count("destroy"), 1)
+
+        open()
+        XCTAssertTrue(LoomGPUIHost.surface(for: window) === surface)
+        surface.pass(at: 3)
+        XCTAssertTrue(surface.showsFrames)
+        XCTAssertEqual(mirrors, initial + 1)
+        XCTAssertEqual(renderer.count("create"), 2)
+        XCTAssertEqual(renderer.count("submit"), 2)
+        window.close()
+        XCTAssertEqual(renderer.count("destroy"), 2)
+        XCTAssertEqual(mirrors, initial + 1)
     }
 
     func testARefusedFrameReplacesTheSurfaceAndWhatItHolds() throws {

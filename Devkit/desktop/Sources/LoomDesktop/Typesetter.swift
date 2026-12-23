@@ -7,12 +7,12 @@ struct Span: Hashable {
     var face: Face
     var flags: UInt32 = 0
     var ink = Ink(0, 0, 0)
-    var background = Ink.clear
+    var gap = 0.0
     var kern = 0.0
     var attachment: Double?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.face == rhs.face && lhs.flags == rhs.flags && lhs.ink == rhs.ink && lhs.background == rhs.background
+        lhs.face == rhs.face && lhs.flags == rhs.flags && lhs.ink == rhs.ink && lhs.gap == rhs.gap
             && lhs.kern == rhs.kern && lhs.attachment == rhs.attachment && lhs.text.utf8.elementsEqual(rhs.text.utf8)
     }
 }
@@ -27,58 +27,129 @@ final class TextBlock {
     let height: Double
     let ascent: Double
     let descent: Double
+    let lineMetrics: [LoomLineMetrics]
+    let quotes: [QuoteBox]
+    private let insets: [Double]
+    private let middles: [Double]
+    private let bounds: [Range<Int>]
+    private let rightToLeft: [Bool]
     var stamp = 0
 
-    fileprivate init(_ key: Typesetter.Key) {
+    fileprivate init(_ key: Typesetter.Key, titles: [TextBlock?], shaper: HostTextShaper) {
+        let text = LoomClusterText(key.spans.map { span in
+            .init(span.text, style: shaper.style(span.face, italic: span.flags & 1 != 0, kern: span.kern, attachment: span.attachment, gap: span.gap))
+        }, shaper: shaper)
+        let face = key.base ?? key.spans.first?.face ?? Face(family: "", size: 13, weight: 400)
+        let metrics = shaper.metrics(face)
+        ascent = metrics.ascent
+        descent = metrics.descent
+        let grid: LoomLineGrid
+        if let height = key.lineHeight {
+            grid = LoomLineGrid(ascent: CGFloat(ascent), descent: CGFloat(descent), fixedHeight: CGFloat(height))
+        } else {
+            let line = CGFloat((ascent + descent).rounded(.down))
+            grid = LoomLineGrid(height: line, spacing: LoomTextBaseline.spacing(lineHeight: line))
+        }
+        height = Double(grid.advance)
+        let width = CGFloat(key.width), shortens = key.truncation == .middle || key.truncation == .start
+        let limit = key.limit > 0 ? key.limit : shortens ? 1 : Int.max
+        let breaker = text.breaker()
+        func last(_ start: Int, _ count: Int, _ room: CGFloat) -> (line: LoomClusterLine, source: LoomClusterLine) {
+            breaker.lastLine(at: start, count: count, width: room, truncation: key.truncation.cut) {
+                LoomClusterText([.init("\u{2026}", style: shaper.style(face))], shaper: shaper).breaker().rest(at: 0)
+            }
+        }
+        let flowed: [LoomClusterLine]
+        var origins: [CGPoint], size: CGSize
+        if key.quotes.isEmpty {
+            var flow = LoomTextFlow<LoomClusterLine>(grid: grid, width: width)
+            flow.wrap(breaker, breakWidth: key.truncation == .balance && limit == .max ? breaker.balancedWidth(width) : width,
+                      indent: CGFloat(min(key.indent, max(0, key.width - 1))), limit: limit, clips: key.truncation == .clip, fit: last)
+            (flowed, origins, size, truncated) = (flow.lines, flow.origins, flow.size, flow.truncated)
+            quotes = []
+        } else {
+            let layout = TextQuoteLayout(breaker, length: text.length, width: width, limit: limit, quotes: key.quotes.map { ($0.range, $0.quote) },
+                                         headerWidths: titles.map { $0?.size.width }, lineHeight: grid.lineHeight, spacing: grid.spacing, lift: 0,
+                                         clips: key.truncation == .clip) { start, _ in
+                let fitted = last(start, breaker.count(at: start, width: width), width)
+                return (fitted.line, fitted.line !== fitted.source)
+            }
+            (flowed, origins, truncated) = (layout.lines, layout.origins, layout.truncated)
+            size = CGSize(width: ceil(layout.width), height: layout.height)
+            quotes = layout.boxes.map { QuoteBox(frame: $0.frame, quote: key.quotes[$0.quote].quote, title: titles[$0.quote]) }
+        }
+        let string = text.string, isHardEnd = string.utf8.last == 0x0A
+        let units = string.utf16
+        func byte(_ offset: Int) -> Int { string.utf8.distance(from: string.startIndex, to: units.index(string.startIndex, offsetBy: offset)) }
+        func end(_ line: LoomClusterLine) -> Int {
+            let end = byte(NSMaxRange(line.characterRange))
+            return end > 0 && line.characterRange.length > 0 && string.utf8[string.utf8.index(string.startIndex, offsetBy: end - 1)] == 0x0A ? end - 1 : end
+        }
         loom_text_begin()
         for span in key.spans {
             if let width = span.attachment {
-                loom_text_attachment(span.text, Float(span.face.size), Float(width))
+                loom_text_attachment(HostTextShaper.plain(span.text), Float(span.face.size), Float(width), Float(span.gap))
             } else {
-                loom_text_span(span.text, span.face.family, Float(span.face.size), Float(span.face.weight), span.flags | (span.face.tabular ? 8 : 0),
-                               span.ink.packed, span.background.packed, Float(span.kern))
+                loom_text_span(HostTextShaper.plain(span.text), span.face.family, Float(span.face.size), Float(span.face.weight), span.flags | (span.face.tabular ? 8 : 0),
+                               span.ink.packed, Float(span.gap), Float(span.kern))
             }
         }
-        id = loom_text_end(Float(key.width), UInt32(max(0, key.limit)), key.truncation, Float(key.indent))
-        ascent = Double(loom_text_ascent(id))
-        descent = Double(loom_text_descent(id))
-        lines = Int(loom_text_lines(id))
-        truncated = loom_text_truncated(id)
-        let id = id, ascent = ascent, descent = descent
-        widths = (0..<lines).map { Double(loom_text_line_width(id, UInt32($0))) }
-        let widest = (widths.max() ?? 0).rounded(.up)
-        if let line = key.lineHeight {
-            height = line
-            let first: Double = (line - ascent - descent) / 2 + ascent
-            baselines = (0..<lines).map { (index: Int) -> Double in
-                let y: Double = Double(index) * line + first
-                return (y * 2).rounded() / 2
+        var ink = key.spans.first?.ink ?? Ink(0, 0, 0)
+        if let last = flowed.last, last.cut != nil {
+            var range = NSRange()
+            let room = width - origins[flowed.count - 1].x
+            let near = min(text.length - 1, breaker.clusterEnd(at: last.characterRange.location, width: room))
+            var location = 0
+            for span in key.spans {
+                range = NSRange(location: location, length: span.text.utf16.count)
+                if NSLocationInRange(near, range) { ink = span.ink; break }
+                location = NSMaxRange(range)
             }
-            size = CGSize(width: widest, height: Double(lines) * line)
-        } else {
-            let line = (ascent + descent).rounded(.down), spacing = (line * 0.12).rounded(.down)
-            height = line + spacing
-            baselines = (0..<lines).map { k in
-                let before = k == 0 ? 0 : Double(k) * line + Double(k - 1) * spacing
-                return (before + line - spacing * 2).rounded(.down) + (k > 0 ? spacing : 0)
-            }
-            size = CGSize(width: widest, height: Double(lines) * (line + spacing))
         }
+        loom_text_base(face.family, Float(face.size), Float(face.weight), face.tabular ? 8 : 0, ink.packed)
+        var bounds = flowed.map { byte($0.characterRange.location)..<end($0) }
+        for (line, bytes) in zip(flowed, bounds) {
+            loom_text_line(UInt32(bytes.lowerBound), UInt32(bytes.upperBound), line.cut != nil, UInt32(byte(line.cut?.lowerBound ?? 0)), UInt32(byte(line.cut?.upperBound ?? 0)))
+        }
+        if key.editing, isHardEnd, !truncated, bounds.count < limit {
+            let last = UInt32(string.utf8.count)
+            loom_text_line(last, last, false, 0, 0)
+            bounds.append(Int(last)..<Int(last))
+            origins.append(CGPoint(x: 0, y: grid.baseline(origins.count)))
+            size.height += grid.advance
+        }
+        id = loom_text_end()
+        self.bounds = bounds
+        rightToLeft = key.natural ? flowed.map(\.flowsRightToLeft) : []
+        self.size = size
+        lines = bounds.count
+        lineMetrics = flowed.map(\.metrics)
+        baselines = origins.map { Double($0.y) }
+        insets = origins.map { Double($0.x) }
+        let middle = key.quotes.isEmpty ? grid.baseline(0) - grid.advance / 2 : CGFloat(ascent - descent) / 2
+        middles = origins.map { Double($0.y - middle) }
+        let id = id
+        widths = bounds.indices.map { Double(loom_text_line_width(id, UInt32($0))) }
     }
 
     deinit { loom_text_free(id) }
 
     func x(_ line: Int, _ byte: Int) -> Double { Double(loom_text_x(id, UInt32(line), UInt32(byte))) }
     func byte(_ line: Int, _ x: Double) -> Int { Int(loom_text_byte(id, UInt32(line), Float(x))) }
-    func start(_ line: Int) -> Int { Int(loom_text_line_start(id, UInt32(line))) }
-    func end(_ line: Int) -> Int { Int(loom_text_line_end(id, UInt32(line))) }
+    func start(_ line: Int) -> Int { bounds.indices.contains(line) ? bounds[line].lowerBound : 0 }
+    func end(_ line: Int) -> Int { bounds.indices.contains(line) ? bounds[line].upperBound : 0 }
+
+    func line(at y: Double) -> Int { (1..<max(1, lines)).last { middles[$0 - 1] + middles[$0] <= y * 2 } ?? 0 }
 
     func lead(_ line: Int, width: Double, align: Align) -> Double {
         guard widths.indices.contains(line) else { return 0 }
+        let start = insets[line]
+        guard quotes.isEmpty else { return start + shift(width: width, align: align) }
+        if rightToLeft.indices.contains(line), rightToLeft[line] { return max(start, Double(size.width) - widths[line]) }
         switch align {
-        case .center: return max(0, ((width - widths[line]) / 2).rounded())
-        case .end: return max(0, width - widths[line])
-        default: return 0
+        case .center: return start + max(0, ((width - start - widths[line]) / 2).rounded())
+        case .end: return max(start, width - widths[line])
+        default: return start
         }
     }
 
@@ -91,10 +162,16 @@ final class TextBlock {
         }
     }
 
-    func forEachImageRect(_ marks: [Mark], origin: (Int) -> CGPoint, draw: (String, CGRect, Double) -> Void) {
-        Mark.imageFragments(marks, lines: lines, bounds: { start($0)..<end($0) }) { name, line, bytes, last, shown in
-            draw(name, rect(line, bytes, lineEnd: last, at: origin(line)), shown)
+    func forEachImageRect(_ marks: [Mark], origin: (Int) -> CGPoint, draw: (String, CGRect, Double, Double?) -> Void) {
+        Mark.imageFragments(marks, lines: lines, bounds: { start($0)..<end($0) }) { name, line, bytes, _, shown, height in
+            let extent = extent(line, bytes), at = origin(line)
+            draw(name, CGRect(x: Double(at.x) + extent.left, y: Double(at.y) + baselines[line] - ascent, width: extent.right - extent.left, height: ascent + descent), shown, height)
         }
+    }
+
+    func extent(_ line: Int, _ bytes: Range<Int>) -> (left: Double, right: Double, gap: Double) {
+        let extent = loom_text_extent(id, UInt32(line), UInt32(bytes.lowerBound), UInt32(bytes.upperBound))
+        return (Double(extent.left), Double(extent.right), Double(extent.gap))
     }
 
     private func rect(_ line: Int, _ bytes: Range<Int>, lineEnd: Int, at: CGPoint) -> CGRect {
@@ -105,30 +182,60 @@ final class TextBlock {
 }
 
 final class Typesetter: TextMeasurer, LoomSpanTextLayout {
+    enum Truncation: Int {
+        case end, middle, start, balance, clip
+
+        init(_ value: UInt8) { self = Self(rawValue: Int(value)) ?? .end }
+
+        var cut: LoomTextTruncation {
+            switch self {
+            case .middle: return .middle
+            case .start: return .start
+            default: return .end
+            }
+        }
+    }
+
     struct Key: Hashable {
         var spans: [Span]
+        var quotes: [Quoted] = []
         var width: Double
         var limit = 0
-        var truncation: UInt32 = 0
+        var truncation = Truncation.end
         var indent = 0.0
         var lineHeight: Double?
+        var base: Face?
+        var editing = false
+        var natural = false
+        var secret = false
     }
 
     struct Content {
         var spans: [Span]
         var marks: [Mark]
+        var backgrounds: [LoomSpanBackground<Ink>] = []
+        var quotes: [Quoted] = []
         var tint: Ink?
         var lineHeight: Double?
+        var base: Face?
+        var secret = false
     }
 
     var palette: Palette { didSet { generation += 1 } }
     private(set) var generation = 0
     let images: Images
+    let shaper = HostTextShaper()
     let spoilers = Spoilers()
     var rects: (TextBlock, Mark, (Int) -> CGPoint) -> [CGRect] = { $0.rects($1.start, $1.end, origin: $2) }
-    private var blocks: [Key: TextBlock] = [:]
+    var edges: (TextBlock, [Int]) -> [Double]? = { block, bytes in
+        guard block.lines == 1, !block.truncated else { return nil }
+        let end = block.end(0)
+        return bytes.map { $0 == end ? block.widths[0] : block.x(0, $0) }
+    }
+    private(set) var blocks: [Key: TextBlock] = [:]
+    private var secrets: [String: String] = [:]
     private var frame = 0
-    private var waiting: [ObjectIdentifier: Element] = [:]
+    private var waiting: [ObjectIdentifier: (element: Element, images: Set<String>)] = [:]
 
     init(palette: Palette, images: Images) {
         self.palette = palette
@@ -136,7 +243,7 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
     }
 
     func sweep() {
-        for (key, element) in waiting where !images.loading(element.style.image) {
+        for (key, (element, names)) in waiting where !names.allSatisfy(images.loading) {
             element.invalidateLayout()
             waiting[key] = nil
         }
@@ -145,12 +252,27 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         blocks = blocks.filter { $0.value.stamp + 128 > frame }
     }
 
+    func setSecret(_ text: String?, for name: String) -> Bool {
+        guard secrets[name] != text else { return false }
+        secrets[name] = text
+        generation += 1
+        return true
+    }
+
+    private func secret(_ s: ElementStyle) -> String {
+        guard let text = secrets[s.secretText] else { return "" }
+        let format = s.secretFormat
+        return format.range(of: "%@").map { format.replacingCharacters(in: $0, with: text) } ?? text
+    }
+
     func block(_ key: Key) -> TextBlock {
+        if key.secret { return shaper.withoutRemembering { TextBlock(key, titles: [], shaper: shaper) } }
         if let known = blocks[key] {
             known.stamp = frame
             return known
         }
-        let made = TextBlock(key)
+        let titles = key.quotes.map { $0.title.map { block(Key(spans: [$0], width: .infinity, limit: 1)) } }
+        let made = TextBlock(key, titles: titles, shaper: shaper)
         made.stamp = frame
         blocks[key] = made
         return made
@@ -164,7 +286,8 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
 
     func content(_ e: Element, drawing: Bool = false) -> Content {
         let s = e.style
-        let spec = e.effectiveFont
+        var spec = e.effectiveFont
+        if !s.counter.isEmpty, spec.monospaced != true { spec.digits = true }
         let base = palette.ink(e.effectiveForeground, "text")
         var flags: UInt32 = 0
         if s.underline { flags |= 2 }
@@ -174,76 +297,88 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         let parsed = s.markdown.isEmpty && s.spans.isNull ? nil : e.textRuns
         let shown = drawing || parsed?.hasSpoiler == true ? spoilers.shown(e, parsed, drawing: drawing) : 0
         if let parsed, !parsed.isPlain, !parsed.string.isEmpty {
-            var rich = content(parsed.rich, spec, base, flags, kern: Double(s.kerning), link: s.markdownLinkInk, shown: shown)
+            var rich = content(parsed.rich, spec, base, flags, kern: Double(s.kerning), link: s.markdownLinkInk, shown: shown, for: e)
             rich.lineHeight = lineHeight
+            rich.base = face
             return rich
         }
-        var text = parsed?.string ?? s.rawText
-        if text.isEmpty, !s.counter.isEmpty { text = s.counter + (s.counterCount ?? "") }
+        let secret = !s.secretText.isEmpty
+        let text = secret ? self.secret(s) : parsed?.string ?? s.rawText
         let span = Span(text: text.isEmpty ? "\u{200b}" : text, face: face, flags: flags, kern: Double(s.kerning))
-        return Content(spans: [span], marks: [], tint: base, lineHeight: lineHeight)
+        return Content(spans: [span], marks: [], tint: base, lineHeight: lineHeight, secret: secret)
     }
 
     func loomSpanTextSize(_ spans: Value, style s: Style, maxWidth: CGFloat, lineLimit: Int?) -> (size: CGSize, lines: Int)? {
         let rich = s.markdown.isEmpty ? LoomSpans.parse(spans) : LoomSpans.parse(spans, markdown: s.markdown, boldInk: s.markdownInk, linkWeight: s.markdownLink)
         guard !rich.string.isEmpty else { return (.zero, 0) }
-        let spans = content(rich, s.font, Ink(0, 0, 0), 0, kern: Double(s.kerning), link: nil, shown: 1).spans
-        let made = block(Key(spans: spans, width: maxWidth < .greatestFiniteMagnitude ? Double(maxWidth) : .infinity, limit: lineLimit ?? 0,
-                             truncation: UInt32(min(3, s.truncation)), indent: 0, lineHeight: nil))
+        let content = content(rich, s.font, Ink(0, 0, 0), 0, kern: Double(s.kerning), link: nil, shown: 1)
+        let made = block(Key(spans: content.spans, quotes: content.quotes, width: maxWidth < .greatestFiniteMagnitude ? Double(maxWidth) : .infinity, limit: lineLimit ?? 0,
+                             truncation: Truncation(s.truncation), base: palette.face(s.font)))
         return (made.size, made.lines)
     }
 
-    private func content(_ rich: LoomRichText, _ spec: FontSpec, _ base: Ink, _ flags: UInt32, kern: Double, link: ColorRef?, shown: Double) -> Content {
+    func badge(_ value: Value) -> Placed? {
+        let rich = LoomSpans.parse(value.asString == nil ? value : .list([.record(["text": value])]))
+        guard !rich.string.isEmpty else { return nil }
+        let content = content(rich, Style().font, palette.ink(nil, "text"), 0, kern: 0, link: nil, shown: 1)
+        let block = block(Key(spans: content.spans, width: .infinity, limit: 1, base: palette.face(Style().font)))
+        return Placed(content: content, block: block, align: .start, width: Double(block.size.width), origin: .zero)
+    }
+
+    private func content(_ rich: LoomRichText, _ spec: FontSpec, _ base: Ink, _ flags: UInt32, kern: Double, link: ColorRef?, shown: Double, for element: Element? = nil) -> Content {
         let source = Array(rich.string.utf16)
-        var spans: [Span] = [], marks: [Mark] = []
+        var spans: [Span] = [], marks: [Mark] = [], backgrounds: [LoomSpanBackground<Ink>] = []
         var offset = 0
         for run in rich.runs where run.location >= 0 && run.length >= 0 && run.location + run.length <= source.count {
             let piece = String(decoding: source[run.location..<(run.location + run.length)], as: UTF16.self)
             var font = spec
-            if let style = run.style { font.style = style; font.size = nil; font.weight = nil }
+            if let style = run.style, palette.fonts[style] != nil { font.style = style; font.size = nil; font.weight = nil }
             if let size = run.size { font.size = CGFloat(size) }
             if let weight = run.weight { font.weight = weight }
             if run.mono || run.code { font.monospaced = true }
+            if run.code, run.size == nil { font.size = CGFloat(max(1, palette.face(font).size - 1)) }
             var face = palette.face(font)
             if run.rounded { face.family = Palette.rounded }
             var span = Span(text: piece, face: face, flags: flags, ink: base, kern: run.kern ?? kern)
             if run.italic { span.flags |= 1 }
             if run.underline { span.flags |= 2 }
             if run.strike { span.flags |= 4 }
-            if let color = run.color { span.ink = palette.ink(color, "text") } else if run.link != nil { span.ink = palette.ink(link, "accent") }
-            if let background = run.background { span.background = palette.ink(background, "surface") }
+            if let color = run.color { span.ink = palette.ink(color, "text") } else if run.link != nil { span.ink = palette.ink(link ?? .token("link"), "accent") }
             var mark = Mark(start: offset, end: offset + piece.utf8.count, link: run.link, spoiler: run.spoiler, shown: run.spoiler ? shown * shown * (3 - 2 * shown) : 1)
             if let image = run.image ?? run.emoji {
                 mark.image = image
-                span.attachment = run.image.flatMap { images.size($0) }.map { Double($0.width) } ?? (face.size * 1.25).rounded(.up)
+                let own = run.image.flatMap { size($0, for: element) }
+                mark.height = own.map { Double($0.height) }
+                span.attachment = own.map { Double($0.width) } ?? (face.size * 1.25).rounded(.up)
             }
-            if run.spoiler {
-                span.background = span.background.faded(mark.shown)
-                span.ink = span.ink.faded(mark.shown)
+            if run.spoiler { span.ink = span.ink.faded(mark.shown) }
+            if let ink = run.background.map({ palette.ink($0, "surface") }), ink.a > 0 {
+                let metrics = shaper.metrics(face), range = NSRange(location: offset, length: piece.utf8.count)
+                let background = LoomSpanBackground(run, range: range, color: ink.faded(mark.shown), ascent: CGFloat(metrics.ascent), descent: CGFloat(metrics.descent))
+                if !spans.isEmpty { spans[spans.count - 1].gap += Double(background.textGap) }
+                span.gap = Double(background.textGap)
+                backgrounds.append(background)
             }
             if mark.link != nil || mark.image != nil || mark.spoiler { marks.append(mark) }
             offset += piece.utf8.count
             spans.append(span)
         }
-        return Content(spans: spans, marks: marks)
+        return Content(spans: spans, marks: marks, backgrounds: backgrounds, quotes: quoted(rich, spec))
     }
 
     func block(_ e: Element, content: Content, width: CGFloat) -> TextBlock {
         let s = e.style
-        let truncation = UInt32(min(3, s.truncation))
-        return block(Key(spans: content.spans, width: width.isFinite ? Double(width) : .infinity, limit: s.lineLimit, truncation: truncation,
-                         indent: Double(s.firstLineIndent), lineHeight: content.lineHeight))
+        return block(Key(spans: content.spans, quotes: content.quotes, width: width.isFinite ? Double(width) : .infinity, limit: s.lineLimit, truncation: Truncation(s.truncation),
+                         indent: Double(s.firstLineIndent), lineHeight: content.lineHeight, base: content.base, natural: s.naturalTextAlignment, secret: content.secret))
     }
 
     func marks(_ e: Element, at local: CGPoint, slop: CGFloat = 0) -> [Mark] {
         let content = content(e)
-        guard !content.marks.isEmpty else { return [] }
-        let s = e.style
-        let width = e.frame.width - s.padding.horizontal, height = e.frame.height - s.padding.top - s.padding.bottom
-        let block = block(e, content: content, width: width)
-        let point = CGPoint(x: local.x - s.padding.leading, y: local.y - s.padding.top - max(0, ((height - block.size.height) / 2).rounded()))
-        return content.marks.filter { mark in
-            rects(block, mark) { CGPoint(x: block.lead($0, width: Double(width), align: s.textAlign), y: 0) }.contains { $0.insetBy(dx: 0, dy: -slop).contains(point) }
+        guard !content.marks.isEmpty || !content.quotes.isEmpty else { return [] }
+        let placed = placed(e, content: content), block = placed.block
+        let point = CGPoint(x: local.x - placed.origin.x, y: local.y - placed.origin.y)
+        return placed.headers.filter { $0.frame.contains(local) }.map { Mark(start: 0, end: 0, link: $0.target) } + content.marks.filter { mark in
+            rects(block, mark) { CGPoint(x: block.lead($0, width: placed.width, align: placed.align), y: 0) }.contains { $0.insetBy(dx: 0, dy: -slop).contains(point) }
         }
     }
 
@@ -251,10 +386,10 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
 
     func links(_ e: Element) -> [(text: String, target: String, frame: CGRect)] {
         let content = content(e)
-        guard content.marks.contains(where: { $0.link != nil }) else { return [] }
+        guard content.hasLinks else { return [] }
         let layout = placed(e, content: content)
         let bytes = Array(layout.text.utf8)
-        return content.marks.compactMap { mark in
+        return layout.headers + content.marks.compactMap { mark in
             guard let target = mark.link, mark.end <= bytes.count else { return nil }
             let frame = layout.rects(mark.start..<mark.end).reduce(CGRect.null) { $0.union($1) }
             guard !frame.isNull else { return nil }
@@ -268,7 +403,7 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         return made.size
     }
 
-    func textBrokeLines(_ element: Element) -> Bool? { (element.textLayout as? TextBlock).map { $0.truncated || $0.lines > 1 } }
+    func textBrokeLines(_ element: Element) -> Bool? { (element.textLayout as? TextBlock).flatMap { $0.lines > 0 ? $0.truncated || $0.lines > 1 : nil } }
 
     func firstBaseline(_ element: Element) -> CGFloat? { (element.textLayout as? TextBlock)?.baselines.first.map { CGFloat($0) } }
 
@@ -277,32 +412,45 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
         return (height - sample.size.height) / 2 + CGFloat(sample.baselines.first ?? 0)
     }
 
+    private func size(_ image: String, for element: Element?) -> CGSize? {
+        if let size = images.size(image) { return size }
+        if let element, images.loading(image) { waiting[ObjectIdentifier(element), default: (element, [])].images.insert(image) }
+        return nil
+    }
+
     func imageSize(_ element: Element) -> CGSize {
         let s = element.style
-        if s.width == nil, s.height == nil, !s.image.isEmpty {
-            if let size = images.size(s.image) { return size }
-            if images.loading(s.image) { waiting[ObjectIdentifier(element)] = element }
+        if s.width == nil, s.height == nil, !s.image.isEmpty, let box = size(s.image, for: element) {
+            guard !s.checkmark.isEmpty, let mark = size(s.checkmark, for: element) else { return box }
+            return CGSize(width: max(box.width, mark.width), height: max(box.height, mark.height))
         }
         let side = CGFloat(palette.face(element.effectiveFont).size)
         let w = s.width.flatMap { $0.isFinite ? $0 : nil }, h = s.height.flatMap { $0.isFinite ? $0 : nil }
         return CGSize(width: w ?? h ?? side + 4, height: h ?? w ?? side + 4)
     }
 
+    func segmentWidths(_ options: [LoomSegmentOption], _ element: Element) -> [CGFloat] {
+        let face = palette.face(element.effectiveFont)
+        return options.map { line($0.title, face, Ink(0, 0, 0)).size.width + $0.iconsWidth + 32 }
+    }
+
     func measureControl(_ element: Element, maxWidth: CGFloat) -> CGSize? {
         let s = element.style
         switch element.kind {
         case .segments:
-            let titles = SegmentOption.read(s.steps)
-            let height: CGFloat = s.compact ? 30 : 40
-            let face = palette.face(element.effectiveFont)
-            let needed = titles.reduce(6.0) { $0 + Double(line($1.title, face, Ink(0, 0, 0)).size.width) + 32 }
-            let standard = Double(max(1, titles.count)) * 68 + 6
-            guard needed > standard || s.fit else { return nil }
-            return CGSize(width: maxWidth.isFinite ? min(CGFloat(needed), maxWidth) : CGFloat(needed), height: height)
-        case .textField where s.lineLimit != 1 && s.lineLimit != 0:
-            let field = Field.block(element, self, width: (maxWidth.isFinite ? maxWidth : 200) - Field.inset(element) - 8)
-            let height = Double(min(field.lines, max(1, s.lineLimit))) * field.height
-            return CGSize(width: maxWidth.isFinite ? maxWidth : 200, height: max(28, height + Field.margin * 2))
+            let titles = LoomSegmentOption.read(s.steps)
+            if GlassSetting.active == .gpui, !s.disabled, !titles.isEmpty, let size = MetalGlassSegmentSize(name: s.glassSize) {
+                let face = Face(family: Palette.system, size: MetalGlassSegmentedLayout.fontSize, weight: 400)
+                let layout = MetalGlassSegmentedLayout(labels: titles.map(\.title), advances: titles.map { Double(line($0.title, face, Ink(0, 0, 0)).size.width) }, size: size)
+                return maxWidth.isFinite ? CGSize(width: min(layout.controlSize.width, maxWidth), height: layout.controlSize.height) : layout.controlSize
+            }
+            return SegmentsLayout.measure(element, self, maxWidth: maxWidth)
+        case .textField where s.lineLimit > 1 || Field.wrapsPlaceholder(element):
+            let width = maxWidth.isFinite ? maxWidth : 200, inner = width - Field.inset(element) - 8
+            let field = Field.block(element, self, width: inner)
+            var lines = min(field.lines, max(1, s.lineLimit))
+            if Field.wrapsPlaceholder(element) { lines = max(lines, Field.block(element, self, width: inner, text: "").lines) }
+            return CGSize(width: width, height: max(28, Double(lines) * field.height + Field.margin * 2))
         case .chart, .chartLegend: return measureChart(element, width: maxWidth)
         default:
             return nil
@@ -310,15 +458,6 @@ final class Typesetter: TextMeasurer, LoomSpanTextLayout {
     }
 }
 
-struct SegmentOption {
-    let id: String
-    let title: String
-    let icon: String
-
-    static func read(_ value: Value) -> [SegmentOption] {
-        (value.asList ?? []).enumerated().map { index, option in
-            guard let fields = option.fields else { return SegmentOption(id: String(index), title: option.text, icon: "") }
-            return SegmentOption(id: fields["id"]?.text ?? String(index), title: fields["title"]?.text ?? "", icon: fields["icon"]?.text ?? "")
-        }
-    }
+extension LoomSegmentOption {
+    var iconsWidth: CGFloat { icons.isEmpty ? 0 : CGFloat(icons.count) * 19 + 1 }
 }

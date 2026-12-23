@@ -1,5 +1,6 @@
 import AppKit
 import LoomCore
+import LoomCoreAnimation
 import LoomGeometry
 
 final class LoomActionlessDelegate: NSObject, CALayerDelegate {
@@ -123,6 +124,27 @@ class LoomMotionLayer: CALayer {
     }
 }
 
+extension CALayer: LoomPausableLayer {
+    var hasParentLayer: Bool { superlayer != nil }
+    var holdsAnimations: Bool { speed == 0 }
+    var animationNames: [String] { animationKeys() ?? [] }
+
+    func pausableAnimation(named name: String) -> LoomPausableAnimation? {
+        animation(forKey: name).map {
+            LoomPausableAnimation(repeatCount: $0.repeatCount, repeatDuration: $0.repeatDuration, isRemovedOnCompletion: $0.isRemovedOnCompletion)
+        }
+    }
+
+    func removeAnimation(named name: String) { removeAnimation(forKey: name) }
+
+    func forEachPausableChild(_ body: (LoomPausableLayer) -> Void) {
+        sublayers?.forEach(body)
+        if let mask { body(mask) }
+    }
+}
+
+extension LoomLayer: LoomPauseMarkedLayer {}
+
 class LoomLayer: LoomMotionLayer {
     private final var ownerLink: ElementLink?
     final var owner: Element? {
@@ -136,6 +158,9 @@ class LoomLayer: LoomMotionLayer {
     final var themeBits: ThemeBits = []
     final var animating = false
     final var geometryOnly = false
+    final var shapedCorners = false
+    final var castsShadow = false
+    final var animatesShadowPath = false
     final var animatesFromModel = false
     final var declaresMove = false
     final var surface: LoomSurface?
@@ -225,7 +250,7 @@ class LoomLayer: LoomMotionLayer {
     override func added(_ anim: CAAnimation, forKey key: String?) {
         guard let key else { return }
         animatedImageMask?.follow(anim, forKey: key)
-        noteFollowable(anim, forKey: key)
+        noteFollowable(LoomNativeFollow.role(of: anim, forKey: key), forKey: key)
     }
 
     override func removeAnimation(forKey key: String) {
@@ -486,7 +511,7 @@ final class StreamedText {
     private func keptRows(_ next: TextBox, _ canvas: Canvas) -> (top: CGFloat, rows: Int)? {
         let new = canvas.plan.key
         guard let old = key, let box, pixels.width == canvas.width, old.ink == box.inkVersion, old.mode == new.mode,
-              pixels.height == canvas.height || !box.backgrounds.contains(where: { $0.pill || $0.block }) && !next.backgrounds.contains(where: { $0.pill || $0.block }),
+              pixels.height == canvas.height || !box.backgrounds.contains(where: { $0.shape == .pill || $0.shape == .block }) && !next.backgrounds.contains(where: { $0.shape == .pill || $0.shape == .block }),
               old.scale == new.scale, old.color == new.color, old.space == new.space, old.inset == new.inset,
               canvas.origin == TextLayer.origin(box, bounds: CGRect(origin: .zero, size: old.size), inset: old.inset, align: old.align),
               let top = next.unchangedHeight(since: box) else { return nil }
@@ -1407,7 +1432,7 @@ final class TextLayer: LoomLayer {
 
     override func configure(_ e: Element, theme: LoomTheme) {
         var newBox = e.textLayout as? TextBox
-        if let whole = newBox, let range = TextBox.pieceRange(e.style.glyphRange), whole.supportsPieces {
+        if let whole = newBox, let range = TextPieceRange(e.style.glyphRange), whole.supportsPieces {
             if let current = box, current.isPiece(of: whole, range) {
                 newBox = current
             } else {
@@ -1617,7 +1642,8 @@ final class TextLayer: LoomLayer {
     }
 
     private func updateRoll(_ spec: TextRollSpec?) {
-        if let current = roll, current.string != box?.string || current.size != box?.size {
+        if let current = roll, current.string != box?.string || current.size != box?.size || !current.isDrawn(in: color, scale: contentsScale) {
+            if current.string == box?.string, current.size == box?.size { rollPlayed = 0 }
             current.remove()
             roll = nil
         }
@@ -1731,7 +1757,7 @@ final class TextLayer: LoomLayer {
         dropStream()
         guard !TextLayer.reducesMotion(), let old, let new, let shown, let parent = superlayer, mask == nil,
               !hasTiles, selection == nil, roll == nil, shader == nil, letters == nil, !revealed else { return }
-        if interrupted == nil, TextStream.isNumericUpdate(old.string as String, new.string as String) {
+        if interrupted == nil, LoomStreamedText.isNumericUpdate(old.string as String, new.string as String) {
             let fade = TextLayer.contentTransition("fade")
             fade.duration = 0.14
             add(fade, forKey: kCATransition)
@@ -2202,7 +2228,7 @@ final class TextLayer: LoomLayer {
                 let generation = emoji[i].generation
                 var loading = true
                 request = source.loadImage(name, size: frame.size, scale: contentsScale) { [weak self, weak target] image, _ in
-                    guard !loading, LoomFrameCommit.queuesHostWork else {
+                    guard !loading, LoomFrameCommit.queuesHostWork || LoomFrameCommit.waitsForFrame() else {
                         self?.setEmojiImage(image, on: target, at: i, generation: generation)
                         return
                     }
@@ -2443,8 +2469,7 @@ final class LiveTextLayer: LoomMotionLayer {
                 ctx.translateBy(x: offset.x, y: offset.y)
                 box.draw(in: ctx, color: color, height: box.size.height, backingScale: scale, isolated: true, onEmptyCanvas: true)
             }
-            let bytes = LoomBitmap.rowBytes(width) * height
-            if bytes >= 16 << 10 && bytes < LoomBitmap.ownedLimit {
+            if LoomBitmap.rowBytes(width) * height < LoomBitmap.ownedLimit {
                 return LoomBitmap.draw(width: width, height: height, space: space, shareStride: true, paint)
             }
             guard let ctx = LoomRasterSpace.context(width: width, height: height, space: space) else { return nil }
@@ -2695,7 +2720,7 @@ final class ImageLayer: LoomLayer {
         }
     }
 
-    static func clips(_ mode: String) -> Bool { mode == "center" || mode == "fill" || mode == "aspectFill" }
+    static func clips(_ mode: String) -> Bool { LoomImageTransform.clips(mode) }
 
     static func options(_ e: Element) -> LoomImageOptions {
         let s = e.style
@@ -2783,7 +2808,7 @@ final class ImageLayer: LoomLayer {
             let shade = k.gray && tint == nil ? image.map(LoomLinearGray.image) : image
             let drawn = space.flatMap { space in shade.map { LoomRasterSpace.drawn($0, space: space) } } ?? shade
             let image = tint.flatMap { tint in drawn.flatMap { ImageLayer.tinted($0, tint, grey: k.greyTint) } } ?? drawn
-            guard !loading, LoomFrameCommit.queuesHostWork else {
+            guard !loading, LoomFrameCommit.queuesHostWork || LoomFrameCommit.waitsForFrame() else {
                 self.applyLoaded(image, animated: animated)
                 return
             }
@@ -3508,6 +3533,7 @@ final class BarLayer: LoomLayer {
             return
         }
         if verticalPadding != nil {
+            if knobShape != nil { resetKnob() }
             layoutVertical()
             return
         }
@@ -3874,7 +3900,7 @@ final class ScrollLayer: LoomLayer {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             defer { CATransaction.commit() }
-            if bendsBottom, let bend = LoomScrollBend() {
+            if bendsBottom, let bend = LoomScrollBend(portal: LoomLensRuntime.portalType) {
                 self.bend = bend
                 insertSublayer(bend.clip, below: indicator)
                 insertSublayer(bend.edge, below: indicator)
@@ -3904,9 +3930,9 @@ final class ScrollLayer: LoomLayer {
     var glideReach: CGFloat = 0
     private var appliedOffset = CGPoint.zero
     private var appliedContentSize = CGSize.zero
-    var contentStamp = LoomFollowStamp(serial: 0, at: 0)
+    var contentStamp = LoomFollowStamp.none
     var minimalRevealActive = false
-    weak var pendingRevealFlash: CALayer?
+    weak var pendingRevealFlash: LoomHostLayer?
 
     override func commonInit() {
         super.commonInit()
@@ -4232,7 +4258,7 @@ final class ScrollLayer: LoomLayer {
         glideReach = 0
         glideBehind = 0
         clearGlideLead()
-        for key in content.animationKeys() ?? [] where key.hasPrefix(ScrollLayer.residualPrefix) || key.hasPrefix(LoomView.revealKey) {
+        for key in content.animationKeys() ?? [] where key.hasPrefix(ScrollLayer.residualPrefix) || key.hasPrefix(LoomRevealMotion.key) {
             content.removeAnimation(forKey: key)
             mirror?.removeAnimation(forKey: key)
             followHub?.note(self)
@@ -4346,6 +4372,54 @@ public enum LoomScrollIndicator {
     public static var style: Style?
 }
 
+final class WaveformPlayedLayer: CALayer {
+    private(set) var draws = 0
+    var drawing = WaveformLayer.Drawing()
+    var inside: CGPath?
+    var coverage: CGImage?
+
+    override init() {
+        super.init()
+        needsDisplayOnBoundsChange = true
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError()
+    }
+
+    override func action(forKey event: String) -> CAAction? {
+        NSNull()
+    }
+
+    override func draw(in ctx: CGContext) {
+        draws += 1
+        guard let inside, bounds.width > 0, bounds.height > 0 else { return }
+        orientWaveform(ctx)
+        WaveformLayer.fill(ctx, inside, drawing.played, coverage: coverage, in: bounds)
+    }
+}
+
+extension CALayer {
+    func orientWaveform(_ ctx: CGContext) {
+        if !contentsAreFlipped() {
+            ctx.translateBy(x: 0, y: bounds.height)
+            ctx.scaleBy(x: 1, y: -1)
+        }
+    }
+}
+
+final class LetterLayer: CALayer {
+    override func action(forKey event: String) -> CAAction? { NSNull() }
+}
+
+final class LoomBakedGlassLayer: CALayer {
+    override func action(forKey event: String) -> CAAction? { NSNull() }
+}
+
 open class SimpleLayer: CALayer {
     public var didEnterHierarchy: (() -> Void)?
     public var didExitHierarchy: (() -> Void)?
@@ -4393,4 +4467,53 @@ open class SimpleLayer: CALayer {
         super.draw(in: ctx)
         onDraw?(self, ctx)
     }
+}
+
+public final class LoomLayerHostRootLayer: CALayer {
+    weak var host: LoomLayerHost?
+    fileprivate var foreground: CALayer?
+
+    public override func layoutSublayers() {
+        super.layoutSublayers()
+        host?.rootLayerDidLayout()
+    }
+}
+
+extension LoomLayerHost {
+    public var foreground: CALayer {
+        if let plane = layer.foreground { return plane }
+        let plane = LoomPlaneLayer.make()
+        plane.anchorPoint = .zero
+        layer.foreground = plane
+        renderer.raisedClipsToRoot = false
+        renderer.raisedHost = { [weak plane] in plane }
+        rebuild()
+        return plane
+    }
+}
+
+open class LoomDocumentLayer: CALayer {
+    public var host: LoomLayerHost? {
+        didSet {
+            if host === oldValue { return }
+            oldValue?.layer.removeFromSuperlayer()
+            if let host {
+                host.scale = contentsScale
+                addSublayer(host.layer)
+            }
+        }
+    }
+
+    open override var contentsScale: CGFloat {
+        didSet { host?.scale = contentsScale }
+    }
+
+    public override func display() {}
+
+    public override func draw(in context: CGContext) {
+        guard let host else { return }
+        LoomLayerSnapshot.render(host, in: context)
+    }
+
+    public override class func defaultAction(forKey event: String) -> CAAction? { NSNull() }
 }

@@ -14,10 +14,29 @@ extension Desktop {
     static var home: Screen?
     #if LOOM_PLATFORM_SERVICES && (os(Linux) || os(Windows))
     static var displays: PlatformObservation?
+    static var network: PlatformObservation?
+    static var settings: [PlatformObservation] = []
+    private static var appearance: PlatformObservation?
+
+    static func followSystem() {
+        let application = Platform.current.application
+        SystemTheme.isDark = application.effectiveAppearance == .dark
+        appearance = application.observeAppearance {
+            SystemTheme.isDark = application.effectiveAppearance == .dark
+            home?.followSystemTheme()
+            if screen !== home { screen?.followSystemTheme() }
+        }
+        LoomStandardLibrary.reduceMotionSource = (
+            current: { Platform.current.accessibility.reduceMotion },
+            observe: { Platform.current.accessibility.observeDisplayOptions($0).cancel })
+        SystemDisplay.follow(reduceTransparency: { Platform.current.accessibility.reduceTransparency },
+                             observe: { Platform.current.accessibility.observeDisplayOptions($0).cancel })
+    }
     #endif
 
     static func start(_ options: Options) throws -> Screen {
-        let base = options.screen.deletingLastPathComponent().deletingLastPathComponent()
+        guard let screenURL = options.screen else { throw Failure(Options.usage) }
+        let base = screenURL.deletingLastPathComponent().deletingLastPathComponent()
         let screens = try DemoScreens.list(base)
         let made = try Screen(options, state: ["screens": DemoScreens.value(screens)])
         made.emitted = { name, args in
@@ -47,18 +66,38 @@ extension Desktop {
 do {
     let options = try Options(Array(CommandLine.arguments.dropFirst()))
     Log.verbose = options.verbose
+    #if os(macOS)
+    ReducedMotion.install()
+    if options.followsSystem { ReducedMotion.followTransparency() }
+    #endif
+    GlassSetting.requested = options.glass
     #if LOOM_PLATFORM_SERVICES && (os(Linux) || os(Windows))
     #if os(Linux)
     LinuxPlatform.install()
     #else
     WindowsPlatform.install()
+    loom_host_attend { WindowsPlatform.drain() }
     #endif
+    if options.followsSystem { Desktop.followSystem() }
     if options.verbose {
         func describe() -> String {
             Platform.current.screens.all.map { "\($0.displayID ?? 0) \(Int($0.frame.minX)),\(Int($0.frame.minY)) \(Int($0.frame.width))x\(Int($0.frame.height))" }.joined(separator: " | ")
         }
         Log.warn("displays: " + describe())
         Desktop.displays = Platform.current.screens.observeParameters { Log.warn("displays changed: " + describe()) }
+        #if os(Windows)
+        Desktop.network = Platform.current.network.observePath(on: .main) { Log.warn("network: connected \($0.isConnected), metered \($0.isMetered)") }
+        #endif
+        let application = Platform.current.application, accessibility = Platform.current.accessibility
+        func report() {
+            let accent = application.accentColor.map { color in
+                "#" + [color.red, color.green, color.blue].map { String(format: "%02x", Int(($0 * 255).rounded())) }.joined()
+            }
+            Log.warn("appearance: dark \(application.effectiveAppearance == .dark), accent \(accent ?? "none"), "
+                + "reduced motion \(accessibility.reduceMotion), reduced transparency \(accessibility.reduceTransparency)")
+        }
+        report()
+        Desktop.settings = [application.observeAppearance(report), accessibility.observeDisplayOptions(report)]
     }
     #endif
     #if os(Windows) && LOOM_PLATFORM_SERVICES
@@ -66,8 +105,11 @@ do {
     loom_host_on_paste {
         guard let screen = Desktop.screen, screen.editing,
               let text = Platform.current.pasteboard.string(forType: .string) else { return }
-        screen.type(text)
+        screen.paste(text)
     }
+    #endif
+    #if os(Linux) || os(Windows)
+    if options.shot == nil, options.bench == nil { HostAudio.install() }
     #endif
     let screen: Screen
     if let name = options.bench {

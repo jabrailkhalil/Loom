@@ -1,6 +1,5 @@
 #if canImport(AppKit)
 import AppKit
-import CoreText
 
 public typealias LoomFont = CTFont
 
@@ -34,7 +33,7 @@ public extension LoomFont {
         NSFont.monospacedDigitSystemFont(ofSize: size, weight: weight.native) as LoomFont
     }
     static func monospacedSystemFont(ofSize size: CGFloat, weight: LoomFontWeight) -> LoomFont {
-        if #available(macOS 10.15, *) { return NSFont.monospacedSystemFont(ofSize: size, weight: weight.native) as LoomFont }
+        if #available(macOS 10.15, *), let font = systemMonospaced(ofSize: size, weight: weight) { return font }
         return monospacedDigitSystemFont(ofSize: size, weight: weight)
     }
     static func named(_ name: String, size: CGFloat) -> LoomFont? { NSFont(name: name, size: size).map { $0 as LoomFont } }
@@ -42,16 +41,24 @@ public extension LoomFont {
     static func attribute(_ value: Any?) -> LoomFont? { (value as? NSFont).map { $0 as LoomFont } }
 
     static func loomMonospaced(ofSize size: CGFloat, weight: LoomFontWeight) -> LoomFont {
-        if #available(macOS 10.15, *) { return NSFont.monospacedSystemFont(ofSize: size, weight: weight.native) as LoomFont }
+        if #available(macOS 10.15, *), let font = systemMonospaced(ofSize: size, weight: weight) { return font }
         return named(weight >= .semibold ? "Menlo-Bold" : "Menlo-Regular", size: size)
             ?? fixedPitch(ofSize: size) ?? systemFont(ofSize: size, weight: weight)
     }
+
+    @available(macOS 10.15, *)
+    private static func systemMonospaced(ofSize size: CGFloat, weight: LoomFontWeight) -> LoomFont? {
+        LoomKeptFaces.monospaced.font { NSFont.monospacedSystemFont(ofSize: size, weight: weight.native) }
+    }
+
     static func fixedPitch(ofSize size: CGFloat) -> LoomFont? { NSFont.userFixedPitchFont(ofSize: size).map { $0 as LoomFont } }
 
     var pointSize: CGFloat { native.pointSize }
     var fontName: String { native.fontName }
     var familyName: String? { native.familyName }
     var ascender: CGFloat { native.ascender }
+    var lineAscent: CGFloat { CTFontGetAscent(self) }
+    var lineDescent: CGFloat { CTFontGetDescent(self) }
     var descender: CGFloat { native.descender }
     var leading: CGFloat { native.leading }
     var capHeight: CGFloat { native.capHeight }
@@ -62,11 +69,18 @@ public extension LoomFont {
     var isBold: Bool { CTFontGetSymbolicTraits(self).contains(.traitBold) }
     var isItalic: Bool { CTFontGetSymbolicTraits(self).contains(.traitItalic) }
     var isMonospaced: Bool { CTFontGetSymbolicTraits(self).contains(.traitMonoSpace) }
+
+    internal static var hasNativeBaselineReference: Bool { true }
+    internal var baselineLineHeight: CGFloat { floor(lineAscent + lineDescent) }
+    internal var baselineCapHeight: CGFloat { CTFontGetCapHeight(self) }
+    internal var baselineReferenceFont: LoomFont? { LoomFont.systemFont(ofSize: pointSize) }
     var weight: LoomFontWeight { LoomFontWeight(rawValue: (CTFontCopyTraits(self) as? [CFString: Any])?[kCTFontWeightTrait] as? CGFloat ?? 0) }
 
     func italicized() -> LoomFont {
-        let descriptor = native.fontDescriptor
-        return with(descriptor.withSymbolicTraits(descriptor.symbolicTraits.union(.italic)), size: pointSize)
+        LoomSlantedFaces.shared.slanted(self) {
+            let descriptor = native.fontDescriptor
+            return with(descriptor.withSymbolicTraits(descriptor.symbolicTraits.union(.italic)), size: pointSize)
+        }
     }
 
     func designed(_ design: String, size: CGFloat) -> LoomFont {
@@ -77,7 +91,13 @@ public extension LoomFont {
         case "serif": system = .serif
         default: system = .monospaced
         }
-        return native.fontDescriptor.withDesign(system).map { with($0, size: size) } ?? self
+        return systemDesigned(system, size: size) ?? self
+    }
+
+    @available(macOS 10.15, *)
+    private func systemDesigned(_ design: NSFontDescriptor.SystemDesign, size: CGFloat) -> LoomFont? {
+        guard let descriptor = native.fontDescriptor.withDesign(design) else { return nil }
+        return LoomKeptFaces.designed.font { NSFont(descriptor: descriptor, size: size) }
     }
 
     func featured(_ features: String, size: CGFloat) -> LoomFont {
@@ -90,11 +110,114 @@ public extension LoomFont {
     func resized(_ size: CGFloat) -> LoomFont { with(native.fontDescriptor, size: size) }
 
     func loomRounded(size: CGFloat) -> LoomFont? {
-        if #available(macOS 10.15, *), let descriptor = native.fontDescriptor.withDesign(.rounded) { return NSFont(descriptor: descriptor, size: size).map { $0 as LoomFont } }
+        if #available(macOS 10.15, *) { return systemDesigned(.rounded, size: size) }
         return nil
     }
 
     var native: NSFont { self as NSFont }
     func with(_ descriptor: NSFontDescriptor, size: CGFloat) -> LoomFont { NSFont(descriptor: descriptor, size: size).map { $0 as LoomFont } ?? self }
+}
+
+extension LoomSymbolAvailability {
+    static let system: LoomSymbolCache? = {
+        guard #available(macOS 11.0, *) else { return nil }
+        return LoomSymbolCache { NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil }
+    }()
+}
+
+final class LoomSlantedFaces {
+    static let shared = LoomSlantedFaces()
+    static let limit = 64
+
+    private let lock = NSLock()
+    private var faces: [ObjectIdentifier: (upright: LoomFont, slanted: LoomFont)] = [:]
+
+    func slanted(_ font: LoomFont, make: () -> LoomFont) -> LoomFont {
+        let key = ObjectIdentifier(font)
+        lock.lock()
+        let known = faces[key]?.slanted
+        lock.unlock()
+        if let known { return known }
+        let made = make()
+        lock.lock()
+        defer { lock.unlock() }
+        if faces.count >= Self.limit { faces.removeAll() }
+        faces[key] = (font, made)
+        return made
+    }
+}
+
+final class LoomKeptFaces {
+    static let monospaced = LoomKeptFaces()
+    static let designed = LoomKeptFaces()
+    static let limit = 64
+    static let attempts = 10
+
+    private let lock = NSLock()
+    private var fonts: [String: NSFont] = [:]
+
+    func font(_ make: () -> NSFont?) -> LoomFont? {
+        for attempt in 0..<Self.attempts {
+            guard let font = autoreleasepool(invoking: make) else { continue }
+            let face = font.fontName
+            guard !face.isEmpty else { continue }
+            lock.lock()
+            defer { lock.unlock() }
+            if attempt > 0 || fonts[face] == nil {
+                if fonts.count >= Self.limit { fonts.removeAll() }
+                fonts[face] = font
+            }
+            return font as LoomFont
+        }
+        return nil
+    }
+}
+#else
+import Foundation
+
+extension LoomSymbolAvailability {
+    static let system: LoomSymbolCache? = nil
+}
+
+public final class LoomFont: Hashable {
+    public let fontName: String
+    public let pointSize: CGFloat
+    public let ascender: CGFloat
+    public let descender: CGFloat
+    public let leading: CGFloat
+    public let capHeight: CGFloat
+    public let isMonospaced: Bool
+
+    public convenience init(name: String, size: CGFloat, ascender: CGFloat, descender: CGFloat, leading: CGFloat = 0, capHeight: CGFloat) {
+        self.init(name: name, size: size, ascender: ascender, descender: descender, leading: leading, capHeight: capHeight, isMonospaced: false)
+    }
+
+    public init(name: String, size: CGFloat, ascender: CGFloat, descender: CGFloat, leading: CGFloat = 0, capHeight: CGFloat, isMonospaced: Bool) {
+        fontName = name
+        pointSize = size
+        self.ascender = ascender
+        self.descender = descender
+        self.leading = leading
+        self.capHeight = capHeight
+        self.isMonospaced = isMonospaced
+    }
+
+    static var hasNativeBaselineReference: Bool { false }
+    public var lineAscent: CGFloat { ascender }
+    public var lineDescent: CGFloat { -descender }
+    var baselineLineHeight: CGFloat { floor(ascender - descender) }
+    var baselineCapHeight: CGFloat { capHeight }
+    var baselineReferenceFont: LoomFont? { nil }
+
+    public static func == (lhs: LoomFont, rhs: LoomFont) -> Bool {
+        lhs.fontName == rhs.fontName && lhs.pointSize == rhs.pointSize && lhs.ascender == rhs.ascender && lhs.descender == rhs.descender
+            && lhs.leading == rhs.leading && lhs.capHeight == rhs.capHeight && lhs.isMonospaced == rhs.isMonospaced
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(fontName)
+        hasher.combine(pointSize)
+        hasher.combine(isMonospaced)
+    }
 }
 #endif

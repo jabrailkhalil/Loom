@@ -27,6 +27,7 @@ struct Token {
     var end: Int = 0
     var contentLine: Int = 0
     var interpolations: [Location] = []
+    var integerMagnitude: UInt? = nil
 }
 
 struct Lexer {
@@ -135,6 +136,10 @@ struct Lexer {
         }
     }
 
+    static func columnCharacters(_ character: Character) -> [Character] {
+        Characters.delimiterPieces(character) ?? [character]
+    }
+
     private let chars: Characters
     var i = 0
     var line = 1
@@ -143,13 +148,17 @@ struct Lexer {
     var comments: [(Int, Int)] = []
     var produced: [Token] = []
     var warnings: [CompileError] = []
+    private(set) var spanningStrings: [Location] = []
+    private(set) var unclosedComment: Location?
     private(set) var restartPoints: [RestartPoint]?
     private var lastRestartOffset: Int?
+    private let skipsInvalidCharacters: Bool
 
-    init(_ source: some StringProtocol, offsetBase: Int = 0, line: Int = 1, recordRestartPoints: Bool = false) {
+    init(_ source: some StringProtocol, offsetBase: Int = 0, line: Int = 1, recordRestartPoints: Bool = false, skipsInvalidCharacters: Bool = false) {
         chars = Characters(source)
         u16 = offsetBase
         self.line = line
+        self.skipsInvalidCharacters = skipsInvalidCharacters
         restartPoints = recordRestartPoints ? [] : nil
         lastRestartOffset = offsetBase > 0 ? offsetBase : nil
     }
@@ -195,10 +204,10 @@ struct Lexer {
         var j = from
         while j < chars.count {
             switch chars[j] {
-            case " ", "\t":
-                j += 1
             case ")", ",", "]", "}", ":", ";", "\n", "\r\n":
                 return true
+            case let c where c.isWhitespace:
+                j += 1
             case "/" where j + 1 < chars.count:
                 if chars[j + 1] == "/" { return true }
                 guard chars[j + 1] == "*" else { return false }
@@ -325,24 +334,26 @@ struct Lexer {
         return false
     }
 
-    private mutating func shortInteger() -> Double? {
+    private mutating func shortInteger() -> UInt? {
         var end = i
-        var value = 0
+        var value: UInt = 0
         while end < chars.codes.count {
             let byte = chars.codes[end]
             guard Self.isDigit(byte) else {
                 if byte >= 128 || byte == UInt8(ascii: ".") || byte == UInt8(ascii: "_") || byte == UInt8(ascii: "%") { return nil }
                 break
             }
-            guard end - i < 15 else { return nil }
-            value = value * 10 + Int(byte - UInt8(ascii: "0"))
+            let (times, multiplyOverflow) = value.multipliedReportingOverflow(by: 10)
+            let (sum, addOverflow) = times.addingReportingOverflow(UInt(byte - UInt8(ascii: "0")))
+            guard !multiplyOverflow, !addOverflow else { return nil }
+            value = sum
             end += 1
         }
         guard end > i else { return nil }
         col += end - i
         u16 += end - i
         i = end
-        return Double(value)
+        return value
     }
 
     private mutating func identifier() -> String {
@@ -394,7 +405,7 @@ struct Lexer {
                 produced.append(Token(kind: .ident(s), loc: loc, end: u16))
             } else if byte.map(Lexer.isDigit) ?? chars[i].isNumber {
                 if let value = shortInteger() {
-                    produced.append(Token(kind: .number(value, isInt: true), loc: loc, end: u16))
+                    produced.append(Token(kind: .number(Double(value), isInt: true), loc: loc, end: u16, integerMagnitude: value))
                     continue
                 }
                 var s = ""
@@ -404,13 +415,16 @@ struct Lexer {
                     if chars[i] != "_" { s.append(chars[i]) }
                     advance()
                 }
-                guard let v = Double(s) else { throw CompileError(message: "bad number \(s)", line: loc.line, column: loc.column) }
+                guard let v = Double(s) else {
+                    if skipsInvalidCharacters { continue }
+                    throw CompileError(message: "bad number \(s)", line: loc.line, column: loc.column)
+                }
                 if i < chars.count, chars[i] == "%", isPercentEnd(i + 1) {
                     advance()
                     produced.append(Token(kind: .string(s + "%"), loc: loc, end: u16))
                     continue
                 }
-                produced.append(Token(kind: .number(v, isInt: isInt), loc: loc, end: u16))
+                produced.append(Token(kind: .number(v, isInt: isInt), loc: loc, end: u16, integerMagnitude: isInt ? UInt(s) : nil))
             } else if byte == UInt8(ascii: "\""), atRawQuote {
                 advance(); advance(); advance()
                 if i < chars.count, chars[i] == "\n" || chars[i] == "\r\n" { advance() }
@@ -461,10 +475,17 @@ struct Lexer {
                     }
                     s.append(ch)
                     advance()
+                    if ch == "\n" || ch == "\r\n", spanningStrings.last?.offset != loc.offset { spanningStrings.append(loc) }
                 }
                 produced.append(Token(kind: .string(s), loc: loc, end: u16, interpolations: interpolations))
             } else {
-                guard let byte, let match = symbol(byte) else { throw CompileError(message: "unexpected character '\(chars[i])'", line: loc.line, column: loc.column) }
+                guard let byte, let match = symbol(byte) else {
+                    if skipsInvalidCharacters {
+                        advance()
+                        continue
+                    }
+                    throw CompileError(message: "unexpected character '\(chars[i])'", line: loc.line, column: loc.column)
+                }
                 let length = match.utf8.count
                 i += length
                 col += length
@@ -509,6 +530,7 @@ struct Lexer {
             }
             if chars[i + 1] == "*" {
                 let start = u16
+                let opening = Location(line: line, column: col, offset: u16)
                 advance(); advance()
                 while i + 1 < chars.count && !(chars[i] == "*" && chars[i + 1] == "/") { advance() }
                 if i + 1 < chars.count {
@@ -516,6 +538,7 @@ struct Lexer {
                 } else {
                     if i < chars.count { advance() }
                     restartPoints = nil
+                    unclosedComment = opening
                 }
                 comments.append((start, u16))
                 continue
@@ -574,6 +597,13 @@ enum ArgValue {
 struct Arg {
     var label: String?
     var value: ArgValue
+    var loc: Location? = nil
+
+    var isUnlabelledValue: Bool {
+        guard label == nil, case let .expr(value) = value else { return false }
+        if case .binding = value { return false }
+        return true
+    }
 }
 
 struct Modifier {
@@ -637,8 +667,9 @@ struct FileAST {
     var components: [String: ComponentAST] = [:]
     var functions: [PureFunction] = []
     var actionFunctions: [String: ActionFuncAST] = [:]
-    var voxels: [(name: String, args: [(String?, ExprAST)], loc: Location)] = []
-    var gameAssets: [(keyword: String, name: String, args: [(String?, ExprAST)], loc: Location)] = []
+    var actionReadings: [String: ActionFuncAST] = [:]
+    var voxels: [(name: String, args: [Arg], loc: Location)] = []
+    var gameAssets: [(keyword: String, name: String, args: [Arg], loc: Location)] = []
     var roots: [ViewAST] = []
 }
 
@@ -657,7 +688,7 @@ extension CompileError {
                 current += 1
                 continue
             }
-            if current == line { text.append(character == "\t" || character == "\r" ? " " : character) }
+            if current == line { text += character == "\t" || character == "\r" ? [" "] : Lexer.columnCharacters(character) }
             if current > line { break }
         }
         guard current == line else { return nil }

@@ -401,6 +401,17 @@ final class SearchTests: XCTestCase {
         w.close()
     }
 
+    func testWindowsLineBreaksBecomeSpaces() {
+        let (w, v) = make()
+        var texts: [String] = []
+        v.onText = { texts.append($0) }
+        v.change(state: .focus, animated: false)
+        v.setString("one\r\ntwo")
+        XCTAssertEqual(v.query, "one two")
+        XCTAssertEqual(texts.last, "one two")
+        w.close()
+    }
+
     func testTokensShiftTheTextAndKeepAnEmptyFieldOpen() throws {
         let (w, v) = make()
         v.change(state: .focus, animated: false)
@@ -546,7 +557,7 @@ final class SearchTests: XCTestCase {
         XCTAssertTrue(native.documentView === field.input)
         XCTAssertTrue(native.superview === view)
         XCTAssertTrue(native.isHidden)
-        XCTAssertFalse(view.subviews.contains { ($0 as? LoomNativeContainerView)?.search != nil })
+        XCTAssertFalse(view.subviews.contains { ($0 as? LoomNativeContainerView)?.field != nil })
         field.change(state: .focus, animated: false)
         XCTAssertFalse(native.isHidden)
         XCTAssertEqual(native.frame, field.hostRect(field.inputFrame))
@@ -688,6 +699,36 @@ final class SearchTests: XCTestCase {
         XCTAssertNil(field.host)
         XCTAssertEqual(field.state, .none)
         XCTAssertFalse(window.firstResponder === field.input)
+    }
+
+    func testTabLeavesSearchAndTokenFieldsInDocumentOrder() throws {
+        let (window, view) = try document("""
+        VStack {
+            Button("Before") { }.id("before")
+            SearchField("Search", text: $q).id("search")
+            TokenField("Add", text: $names, tokens: []).id("tokens")
+            Button("After") { }.id("after")
+        }
+        """, decls: "state q = \"\"\nstate names = \"\"")
+        defer { window.close() }
+        func press(_ selector: Selector, typing text: String = "") throws {
+            let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+            if !text.isEmpty { editor.insertText(text, replacementRange: editor.selectedRange()) }
+            editor.doCommand(by: selector)
+            view.updateNow()
+        }
+        XCTAssertTrue(view.focusField(id: "search"))
+        try press(#selector(NSResponder.insertTab(_:)), typing: "a")
+        XCTAssertEqual(view.searchField(for: try XCTUnwrap(view.element(id: "search")))?.query, "a")
+        XCTAssertEqual(view.focusedInputElement?.style.id, "tokens")
+        try press(#selector(NSResponder.insertTab(_:)), typing: "b")
+        XCTAssertEqual(view.runtime.value(of: "names"), .string("b"))
+        XCTAssertEqual(view.focused?.style.id, "after")
+        XCTAssertTrue(view.focusField(id: "tokens"))
+        try press(#selector(NSResponder.insertBacktab(_:)))
+        XCTAssertEqual(view.focusedInputElement?.style.id, "search")
+        try press(#selector(NSResponder.insertBacktab(_:)))
+        XCTAssertEqual(view.focused?.style.id, "before")
     }
 }
 

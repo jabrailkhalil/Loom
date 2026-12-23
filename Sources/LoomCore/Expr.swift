@@ -72,6 +72,8 @@ public enum Builtin: UInt8, CaseIterable {
         case "pow": return .pow
         case "sqrt": return .sqrt
         case "random": return .random
+        case "$mergeRecord": return .mergeRecord
+        case "$removeAt": return .removeAt
         default: return standardNames[name]
         }
     }
@@ -210,6 +212,7 @@ public struct Expr: Hashable {
     public var usesLocals: Bool
     public private(set) var calls = false
     public private(set) var compiles = false
+    var iterates = false
     private(set) var refinable = false
     public var code: [Instr]
     var exec: [Instr] = []
@@ -259,6 +262,7 @@ public struct Expr: Hashable {
         var usesLocals = false
         var calls = false
         var compiles = false
+        var iterates = false
         var applies = false
         for (n, i) in code.enumerated() {
             switch i {
@@ -274,7 +278,9 @@ public struct Expr: Hashable {
             case .apply:
                 calls = true
                 applies = true
-            case .each: calls = true
+            case .each:
+                calls = true
+                iterates = true
             case .makeRecord, .makeList, .index: compiles = true
             default: break
             }
@@ -283,6 +289,7 @@ public struct Expr: Hashable {
         self.fieldInfo = whole == deps && fields.isEmpty ? nil : ExprFieldDeps(whole: whole, fields: fields)
         self.usesLocals = usesLocals
         self.calls = calls
+        self.iterates = iterates
         self.compiles = calls || (compiles && code.count >= 6)
         self.refinable = applies && !whole.isEmpty
         self.fast = Expr.fastPath(code)
@@ -1106,14 +1113,15 @@ public enum VM {
             case .find: if r.isTruthy { return item }
             case .findIndex: if r.isTruthy { return .int(i) }
             case .minBy, .maxBy:
-                if best == .null || (compare(r, best).map { op == .minBy ? $0 < 0 : $0 > 0 } ?? false) {
+                if r != .null, best == .null || (compare(r, best).map { op == .minBy ? $0 < 0 : $0 > 0 } ?? false) {
                     best = r
                     acc = item
                 }
             case .reduce: stack.set(x - 1, r)
             case .groupBy:
                 steps += cost(item)
-                guard steps <= stepLimit, !r.isCollection, !r.isNull else { return nil }
+                guard steps <= stepLimit else { return nil }
+                guard !r.isCollection, !r.isNull else { return .null }
                 grouped[r.text, default: []].append(item)
             }
         }
@@ -1518,7 +1526,7 @@ public enum VM {
             if forms.count >= 3 {
                 idx = n10 == 1 && n100 != 11 ? 0 : (n10 >= 2 && n10 <= 4 && !(n100 >= 12 && n100 <= 14) ? 1 : 2)
             } else {
-                idx = n == 1 ? 0 : forms.count - 1
+                idx = n.magnitude == 1 ? 0 : forms.count - 1
             }
             let form = forms[idx].text
             let formBytes = form.utf8.count
@@ -1538,13 +1546,19 @@ public enum VM {
         case .first: return a0.asList?.first ?? .null
         case .last: return a0.asList?.last ?? .null
         case .sum:
-            guard let list = a0.asList else { return .int(0) }
             if args.count > 1 {
+                let items: [Value]
+                switch a0 {
+                case let .list(values): items = values
+                case let .record(entries): items = entries.map { entryShape.make(.string($0.key), $0.value) }
+                default: return .int(0)
+                }
                 let site = LoomFieldSite.make(a1.text)
                 var result: Value = .int(0)
-                for value in list { result = binary(.add, result, field(value, site)) }
+                for value in items { result = binary(.add, result, field(value, site)) }
                 return result
             }
+            guard let list = a0.asList else { return .int(0) }
             var total = 0
             for index in list.indices {
                 if case let .int(integer) = list[index] {
@@ -1626,17 +1640,7 @@ public enum VM {
             guard n.count >= 3 else { return .null }
             return .string(ColorRef.rgba(ColorRef.hsl(n[0], n[1], n[2], n.count > 3 ? n[3] : 1)).string)
         case .substring:
-            let text = a0.text
-            let from = Swift.max(0, a1.asInt ?? 0)
-            guard let start = text.index(text.startIndex, offsetBy: from, limitedBy: text.endIndex) else {
-                return .string("")
-            }
-            guard args.count > 2, let to = args[2].asInt else {
-                return .string(String(text[start...]))
-            }
-            let length = Swift.max(from, to) - from
-            let end = text.index(start, offsetBy: length, limitedBy: text.endIndex) ?? text.endIndex
-            return .string(String(text[start..<end]))
+            return .string(LoomText.substring(a0.text, from: Swift.max(0, a1.asInt ?? 0), to: args.count > 2 ? args[2].asInt : nil))
         case .padStart, .padEnd:
             let s = a0.text
             let pad = args.count > 2 ? args[2].text : " "
@@ -1677,12 +1681,15 @@ public enum VM {
     }
 
     static func colorValue(_ args: ValueBuffer) -> Value {
-        guard let first = args.first, let base = ColorRef(first) else { return .null }
+        guard let first = args.first, let base = ColorRef.operand(first) else { return .null }
         var c = base
         var rest = args.dropFirst()
         if let second = rest.first, case .string = second {
-            guard let dark = ColorRef(second) else { return .null }
-            c = .themed(base, dark)
+            guard var dark = ColorRef.operand(second) else { return .null }
+            var light = base
+            if case let .themed(side, _) = light { light = side }
+            if case let .themed(_, side) = dark { dark = side }
+            c = .themed(light, dark)
             rest = rest.dropFirst()
         }
         if case let .list(fixed)? = rest.first {

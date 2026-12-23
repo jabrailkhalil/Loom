@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCompiler
 import LoomCore
 import LoomUI
@@ -36,6 +36,11 @@ public struct LoomCommandLine {
 
     private func options(_ name: String) -> [String] {
         args.indices.compactMap { args[$0] == name && $0 + 1 < args.count ? args[$0 + 1] : nil }
+    }
+
+    private var docsWords: [String] {
+        let options = ["--repo", "--overrides", "--out", "--profile", "--prelude", "--library"]
+        return args.indices.dropFirst(2).filter { !args[$0].hasPrefix("--") && !options.contains(args[$0 - 1]) }.map { args[$0] }
     }
 
     private var usage: String {
@@ -88,15 +93,10 @@ public struct LoomCommandLine {
             strings: { strings }
         )
         directoryHost.onDemo = { source, title, id in
-            let app = NSApplication.shared
-            app.setActivationPolicy(.regular)
-            directoryHost.onDemo = nil
-            directoryHost.demo(source: source, title: title, id: id)
-            app.activate(ignoringOtherApps: true)
-            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { _ in
-                DispatchQueue.main.async { if !NSApp.windows.contains(where: { $0.isVisible }) { exit(0) } }
+            LoomEditorWindow.runApplication {
+                directoryHost.onDemo = nil
+                directoryHost.demo(source: source, title: title, id: id)
             }
-            app.run()
         }
         return directoryHost
     }
@@ -149,7 +149,7 @@ public struct LoomCommandLine {
         LoomCompilation.useInProcessCompiler()
         let developerCLI = ProcessInfo.processInfo.environment["LOOM_DEVELOPER_CLI"] == "1"
         let developerCommand = args.count > 1 && LoomDeveloperCommand.commands.contains(args[1]) &&
-            (args[1] != "docs" || args.contains("--json") || args.dropFirst(2).first == "cli")
+            (args[1] != "docs" || args.contains("--json") || docsWords.first == "cli")
         if developerCLI || developerCommand {
             let result = LoomDeveloperCommand(program: developerCLI ? "loom" : host.command).run(Array(args.dropFirst()))
             if args.contains("--json") {
@@ -172,7 +172,7 @@ public struct LoomCommandLine {
             _ = applyPreludeOptions()
             LoomDocs.repositoryRoot = repositoryRoot()
             let directoryHost = makeHost()
-            let words = args.dropFirst(2).prefix { !$0.hasPrefix("--") }
+            let words = docsWords
             let topic = words.isEmpty ? nil : words.joined(separator: " ")
             let result = LoomAgentTools(host: directoryHost).call("loom_docs", topic.map { ["topic": $0] } ?? [:])
             if let text = result["text"] as? String {
@@ -265,12 +265,7 @@ public struct LoomCommandLine {
             let source = try String(contentsOfFile: args[1], encoding: .utf8)
             let input = URL(fileURLWithPath: args[1]).standardizedFileURL.resolvingSymlinksInPath()
             let base = input.deletingLastPathComponent()
-            var moduleRoot = base
-            while moduleRoot.path != "/", moduleRoot.lastPathComponent != "Loom" {
-                moduleRoot.deleteLastPathComponent()
-            }
-            if moduleRoot.path == "/" { moduleRoot = base }
-            let modules = LoomModules.fileResolver(root: moduleRoot)
+            let modules = LoomModules.fileResolver(root: LoomScreenBuild.moduleRoot(from: base))
             var doc: Document
             do {
                 let theme = repositoryRoot() == nil && host.profile.name == LoomHostProfile.engine.name ? LoomDeveloperTools.standaloneTheme : nil

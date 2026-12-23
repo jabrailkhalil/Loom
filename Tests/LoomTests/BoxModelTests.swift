@@ -42,6 +42,25 @@ final class BoxModelTests: XCTestCase {
         XCTAssertEqual(root.contentSize.width, 40)
     }
 
+    func testTallerScrollViewThatOnceRubberBandedStaysWithinItsContent() throws {
+        let document = try LoomCompiler.compile("""
+        ScrollView {
+            Rect().frame(height: 500)
+        }.id("scroll")
+        """)
+        let runtime = LoomRuntime(document: document)
+        let engine = LayoutEngine(measurer: FixedMeasurer())
+        engine.layout(runtime.root, in: CGSize(width: 100, height: 200))
+        let scroll = find(runtime.root, "scroll")
+        scroll.elasticOffsets = true
+        scroll.scrollOffset.y = 300
+        engine.layout(runtime.root, in: CGSize(width: 100, height: 300))
+        XCTAssertEqual(scroll.scrollOffset.y, 200)
+        scroll.scrollOffset.y = 220
+        engine.layout(runtime.root, in: CGSize(width: 100, height: 350))
+        XCTAssertEqual(scroll.scrollOffset.y, 170)
+    }
+
     func testNaturalScrollHeightIncludesBothContentInsets() throws {
         let root = try layout("""
         VStack(spacing: 0) {
@@ -95,6 +114,21 @@ final class BoxModelTests: XCTestCase {
         XCTAssertEqual(find(plain, "field").frame, CGRect(x: 0, y: 24, width: 200, height: 30))
     }
 
+    func testWrapKeepsItsRowWithAFractionalSpacing() throws {
+        let root = try layout("""
+        VStack(spacing: 0, alignment: .leading) {
+            Wrap(spacing: 4.4) {
+                Rect().frame(width: 40, height: 20)
+                Rect().frame(width: 40, height: 20).id("last")
+            }
+            Rect().frame(width: 10, height: 10).id("next")
+        }.fillWidth()
+        """, CGSize(width: 300, height: CGFloat.infinity))
+        XCTAssertEqual(find(root, "last").frame.minX, 44.4, accuracy: 0.001)
+        XCTAssertEqual(find(root, "last").frame.minY, 0)
+        XCTAssertEqual(find(root, "next").frame.minY, 20)
+    }
+
     func testLeadingChildTracksMirroredParentResize() throws {
         let rt = LoomRuntime(document: try LoomCompiler.compile("""
         VStack(alignment: .leading) {
@@ -145,6 +179,74 @@ final class BoxModelTests: XCTestCase {
         XCTAssertEqual(z.frame.origin, CGPoint(x: 7, y: 5))
     }
 
+    func testLaterPaddingAndMarginSidesSurviveAChangeOfTheEarlierValue() throws {
+        let chains = [
+            ".padding(compact ? 6 : 12).padding(top: 0)",
+            ".padding(h: compact ? 6 : 12).padding(leading: 2)",
+            ".padding(top: compact ? 6 : 12).padding(3)",
+            ".padding(compact ? 6 : 12).padding(bottom: compact ? 1 : 2)",
+            ".margin(compact ? 6 : 12).margin(bottom: 1)",
+            ".margin(leading: compact ? 6 : 12).margin(h: 4)"
+        ]
+        for chain in chains {
+            let document = try LoomCompiler.compile("state compact = false\nVStack { Text(\"Title\")\(chain).id(\"title\") }")
+            let runtime = LoomRuntime(document: document)
+            for compact in [true, false] {
+                runtime.set("compact", .bool(compact))
+                _ = runtime.flush()
+                let fresh = LoomRuntime(document: document, initialState: ["compact": .bool(compact)])
+                let updated = find(runtime.root, "title").style, expected = find(fresh.root, "title").style
+                XCTAssertEqual(updated.padding, expected.padding, "\(chain) compact \(compact)")
+                XCTAssertEqual(updated.margin, expected.margin, "\(chain) compact \(compact)")
+            }
+        }
+    }
+
+    func testModifiersOfAGroupFollowTheState() throws {
+        let rt = LoomRuntime(document: try LoomCompiler.compile("""
+        state open = false
+        state log = []
+        component Details() { Group { Text("One"); Text("Two") } }
+        VStack {
+            Group { Text("Direct").id("text") }.hidden(!open).color(open ? "#FF0000" : "#0000FF").id("direct").onChange(of: open) { log.append(newValue) }
+            Details().hidden(!open).id("component")
+            for row in [1, 2] key row { Group { Text("Row") }.hidden(open == (row == 1)).id("row-\\(row)") }
+        }
+        """))
+        _ = rt.flush()
+        for open in [false, true, false] {
+            rt.set("open", .bool(open))
+            _ = rt.flush()
+            XCTAssertEqual(find(rt.root, "direct").style.hidden, !open)
+            XCTAssertEqual(find(rt.root, "component").style.hidden, !open)
+            XCTAssertEqual(find(rt.root, "row-1").style.hidden, open)
+            XCTAssertEqual(find(rt.root, "row-2").style.hidden, !open)
+            XCTAssertEqual(find(rt.root, "text").effectiveForeground, ColorRef(.string(open ? "#FF0000" : "#0000FF")))
+        }
+        XCTAssertEqual(rt.value(of: "log"), .list([.bool(true), .bool(false)]))
+    }
+
+    func testHiddenGroupsAndConditionsLeaveNoGap() throws {
+        let rt = LoomRuntime(document: try LoomCompiler.compile("""
+        state open = false
+        component Label(open) { if open { Text("Open") } else { Text("Closed") } }
+        component Rows() { for row in [1, 2] key row { Text("Row") } }
+        VStack(spacing: 4) {
+            Group { Text("One"); Text("Two") }.hidden(!open)
+            Label(open: open).hidden(!open)
+            Rows().hidden(!open)
+            Text("Last").id("last")
+        }
+        """))
+        let engine = LayoutEngine(measurer: FixedMeasurer())
+        for open in [false, true, false] {
+            rt.set("open", .bool(open))
+            _ = rt.flush()
+            engine.layout(rt.root, in: CGSize(width: 200, height: CGFloat.infinity))
+            XCTAssertEqual(find(rt.root, "last").frame.minY, open ? 100 : 0)
+        }
+    }
+
     func testPercentSizes() throws {
         let root = try layout("""
         VStack(spacing: 0, alignment: .leading) {
@@ -162,6 +264,12 @@ final class BoxModelTests: XCTestCase {
         VStack(alignment: .leading) { Rect().frame(width: "\\(p)%", height: 10).id("a") }
         """, CGSize(width: 200, height: CGFloat.infinity))
         XCTAssertEqual(find(root, "a").frame.width, 80)
+    }
+
+    func testPercentBeforeNonBreakingSpace() throws {
+        let doc = try LoomCompiler.compile("state width = 50%\u{a0}\nText(str(17%\u{a0}5))")
+        XCTAssertEqual(doc.state[0].initial, .string("50%"))
+        XCTAssertEqual(LoomRuntime(document: doc).root.style.text, "2")
     }
 
     func testPercentIsNotModulo() throws {
@@ -340,6 +448,22 @@ final class BoxModelTests: XCTestCase {
         XCTAssertEqual(find(root, "a").frame.minY + 20, find(root, "b").frame.minY + 10)
     }
 
+    func testBaselineThroughNestedStacksFollowsTheFirstChildsAlignSelf() throws {
+        for container in ["HStack", "ZStack"] {
+            let root = try layout("""
+            HStack(spacing: 0, alignment: .firstBaseline) {
+                \(container)(spacing: 0) {
+                    Text("A").font(size: 20).alignSelf(.top).id("a")
+                    Rect().frame(width: 10, height: 60)
+                }.id("inner")
+                Text("b").font(size: 10).id("b")
+            }
+            """, CGSize(width: 300, height: 100), measurer: BaselineMeasurer())
+            XCTAssertEqual(find(root, "a").frame.minY, 0, container)
+            XCTAssertEqual(find(root, "inner").frame.minY + 20, find(root, "b").frame.minY + 10, container)
+        }
+    }
+
     func testBaselineThroughAVStackFollowsItsJustification() throws {
         for justify in ["center", "end", "start"] {
             let root = try layout("""
@@ -350,6 +474,35 @@ final class BoxModelTests: XCTestCase {
             """, CGSize(width: 300, height: 100), measurer: BaselineMeasurer())
             XCTAssertEqual(find(root, "column").frame.minY + find(root, "a").frame.minY + 20, find(root, "b").frame.minY + 10, justify)
         }
+    }
+
+    func testViewsThatSpanABaselineRowDoNotMoveItsText() throws {
+        let row = """
+        Text("12").font(size: 20).id("number")
+        Divider().id("divider")
+        Text("members").font(size: 10).id("label")
+        Rect().frame(width: 3).fillHeight().id("bar")
+        Rect().frame(width: 3).id("line")
+        """
+        let nested = """
+        HStack(alignment: .firstBaseline) {
+            HStack(alignment: .firstBaseline) { Rect().frame(width: 3).fillHeight(); \(row) }.id("row")
+            Text("online").font(size: 20).id("outer")
+        }
+        """
+        for rows in ["HStack(alignment: .firstBaseline) { \(row) }.id(\"row\")", nested] {
+            let root = try layout("VStack(alignment: .leading) { \(rows) }", CGSize(width: 400, height: 100), measurer: BaselineMeasurer())
+            XCTAssertEqual(find(root, "row").frame.height, 25, rows)
+            XCTAssertEqual(find(root, "number").frame.minY, 0, rows)
+            XCTAssertEqual(find(root, "label").frame.minY, 10, rows)
+            for id in ["divider", "bar", "line"] {
+                XCTAssertEqual(find(root, id).frame.minY, 0, "\(id) \(rows)")
+                XCTAssertEqual(find(root, id).frame.height, 25, "\(id) \(rows)")
+            }
+        }
+        let root = try layout("VStack { \(nested) }", CGSize(width: 400, height: 100), measurer: BaselineMeasurer())
+        XCTAssertEqual(find(root, "row").frame.minY, 0)
+        XCTAssertEqual(find(root, "outer").frame.minY, 0)
     }
 
     func testLineHeightInheritsLikeFont() throws {
@@ -364,6 +517,28 @@ final class BoxModelTests: XCTestCase {
         XCTAssertEqual(MemoryLayout<FontSpec>.size, 53)
     }
 
+    func testChangingAnInheritedLineHeightLaysOutTheTextAgain() throws {
+        final class LineMeasurer: TextMeasurer {
+            func measureText(_ element: Element, maxWidth: CGFloat) -> CGSize {
+                CGSize(width: 40, height: element.effectiveFont.lineHeight(pointSize: 10) ?? 12)
+            }
+            func imageSize(_ element: Element) -> CGSize { .zero }
+        }
+        for modifier in ["lineHeight(loose ? 2 : 1)", "lineHeight(points: loose ? 20 : 10)"] {
+            let runtime = LoomRuntime(document: try LoomCompiler.compile("""
+            state loose = false
+            VStack(spacing: 0) { HStack { Text("Note").id("note") } }.\(modifier)
+            """))
+            let engine = LayoutEngine(measurer: LineMeasurer())
+            for (loose, height) in [(false, 10), (true, 20), (false, 10)] as [(Bool, CGFloat)] {
+                runtime.set("loose", .bool(loose))
+                _ = runtime.flush()
+                engine.layout(runtime.root, in: CGSize(width: 200, height: 200))
+                XCTAssertEqual(find(runtime.root, "note").frame.height, height, "\(modifier) loose \(loose)")
+            }
+        }
+    }
+
     func testAspectHeightFollowsTheLimitedWidth() throws {
         let root = try layout("""
         VStack(spacing: 0) {
@@ -373,6 +548,63 @@ final class BoxModelTests: XCTestCase {
         """, CGSize(width: 400, height: CGFloat.infinity))
         XCTAssertEqual(find(root, "capped").frame.size, CGSize(width: 200, height: 100))
         XCTAssertEqual(find(root, "raised").frame.size, CGSize(width: 100, height: 50))
+    }
+
+    func testAspectWidthFollowsTheLimitedHeight() throws {
+        let root = try layout("""
+        HStack(spacing: 0) {
+            Rect().frame(height: "100%", maxHeight: 50).aspect(2).id("capped")
+            Rect().frame(height: 40, minHeight: 60).aspect(2).id("raised")
+        }
+        """, CGSize(width: 400, height: 200))
+        XCTAssertEqual(find(root, "capped").frame.size, CGSize(width: 100, height: 50))
+        XCTAssertEqual(find(root, "raised").frame.size, CGSize(width: 120, height: 60))
+    }
+
+    func testMinimumWidthWrapsTheContentAtThatWidth() throws {
+        let label = "Text(\"aaaaaaaaaaaaaaaa\").frame(minWidth: 140).id(\"label\")"
+        for parent in ["VStack(spacing: 0, alignment: .leading)", "ZStack", "ScrollView", "Wrap"] {
+            let root = try layout("\(parent) { \(label) }", CGSize(width: 70, height: 100))
+            XCTAssertEqual(find(root, "label").frame.size, CGSize(width: 140, height: 16), parent)
+        }
+        let value = "Text(\"bbbbbbbbbbbbbbbbbbbb\")"
+        for siblings in ["Rect().frame(width: 100, height: 10)", value, "\(value); \(value)"] {
+            let root = try layout("HStack(spacing: 0, alignment: .top) { \(label); \(siblings) }", CGSize(width: 200, height: CGFloat.infinity))
+            XCTAssertEqual(find(root, "label").frame.size, CGSize(width: 140, height: 16), siblings)
+        }
+    }
+
+    func testTextPlacedBelowItsMinimumWidthKeepsAllItsLines() throws {
+        let label = "Text(\"aaaaaaaaaaaaaaaa\").frame(minWidth: 140).id(\"label\")"
+        for source in ["List { \(label) }", "Grid(columns: 1) { \(label) }", "ViewThatFits { \(label) }",
+                       "VStack(alignment: .stretch) { \(label) }", "VStack { \(label).fillWidth() }", "ZStack { \(label).fillWidth() }"] {
+            let root = try layout(source, CGSize(width: 70, height: CGFloat.infinity))
+            XCTAssertEqual(find(root, "label").frame.size, CGSize(width: 70, height: 32), source)
+        }
+    }
+
+    func testAspectOfAShapeDoesNotDependOnTheOfferedHeight() throws {
+        let root = try layout("""
+        VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                Rect().fillWidth().aspect(2).id("cover")
+                Rect().aspect(4).id("banner")
+            }.frame(height: 300)
+            HStack(spacing: 0) {
+                Rect().grow().aspect(2).id("preview")
+                Rect().frame(height: 150).grow()
+            }
+            VStack(spacing: 0) { Rect().grow().aspect(2).id("rest") }.frame(height: 40)
+            ZStack { Rect().fillWidth().fillHeight().aspect(2).id("filled") }.frame(height: 30)
+            LazyGrid(columns: 4, spacing: 0, cellHeight: 50) { Rect().aspect(1).id("cell") }
+        }
+        """, CGSize(width: 400, height: CGFloat.infinity))
+        XCTAssertEqual(find(root, "cover").frame, CGRect(x: 0, y: 0, width: 400, height: 200))
+        XCTAssertEqual(find(root, "banner").frame, CGRect(x: 0, y: 0, width: 400, height: 100))
+        XCTAssertEqual(find(root, "preview").frame, CGRect(x: 0, y: 25, width: 200, height: 100))
+        XCTAssertEqual(find(root, "rest").frame.size, CGSize(width: 400, height: 40))
+        XCTAssertEqual(find(root, "filled").frame.size, CGSize(width: 400, height: 30))
+        XCTAssertEqual(find(root, "cell").frame.size, CGSize(width: 100, height: 50))
     }
 
     func testBoxPropertiesCompile() throws {

@@ -38,6 +38,7 @@ pub(super) struct List {
     pub casts: bool,
     pub reads_below: bool,
     bytes: Vec<u8>,
+    stack: Vec<Open>,
 }
 
 #[derive(Clone, Copy)]
@@ -53,7 +54,7 @@ struct Open {
 }
 
 #[inline(always)]
-fn map(m: Transform, [x, y, w, h]: Area) -> Option<Area> {
+pub(super) fn map(m: Transform, [x, y, w, h]: Area) -> Option<Area> {
     let span = |a: f32, b: f32, origin: f32| {
         let (p, q) = (a * x, a * (x + w));
         let (r, s) = (b * y, b * (y + h));
@@ -142,7 +143,7 @@ fn local_area(op: u32, p: &[u8], path: Option<&Rc<[u8]>>) -> Option<Area> {
             let shadow = dilate([x + dx, y + dy, w, h], spread.max(0.) + 3. * blur.max(0.));
             union(Some(area), Some(shadow))
         }
-        4 | 64 | 65 | 69 => Some(floats::<4>(p, 0)),
+        4 | 64 | 65 | 69 | 76 => Some(floats::<4>(p, 0)),
         5 | 21 => Some(floats::<4>(p, 16)),
         6 => path_area(p, path?),
         _ => None,
@@ -222,11 +223,24 @@ impl List {
     }
 
     pub fn link(&mut self, viewport: Size<DevicePixels>, scale: f32) -> Result<()> {
+        let mut stack = std::mem::take(&mut self.stack);
+        stack.clear();
+        let result = self.link_with_stack(viewport, scale, &mut stack);
+        stack.clear();
+        self.stack = stack;
+        result
+    }
+
+    fn link_with_stack(
+        &mut self,
+        viewport: Size<DevicePixels>,
+        scale: f32,
+        stack: &mut Vec<Open>,
+    ) -> Result<()> {
         let mut space = Space {
             matrix: Transform::from_scale(scale, scale),
             clip: Some([0., 0., viewport.width.0 as f32, viewport.height.0 as f32]),
         };
-        let mut stack = Vec::<Open>::new();
         (self.casts, self.reads_below) = (false, false);
         for n in 0..self.items.len() {
             let op = self.items[n].op;
@@ -338,5 +352,49 @@ impl List {
                 text: item.text.as_ref(),
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::size;
+
+    fn raw(op: u32, payload: &[u32]) -> Vec<u8> {
+        let len = 8 + payload.len() as u32 * 4;
+        let mut out = Vec::with_capacity(len as usize);
+        out.extend_from_slice(&op.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        for word in payload {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn link_reuses_stack_across_calls_and_errors() {
+        let viewport = size(DevicePixels(64), DevicePixels(64));
+        let mut list = List::default();
+        list.push(9, &raw(9, &[0.5f32.to_bits()]), None, None, None, None)
+            .unwrap();
+        list.push(10, &raw(10, &[]), None, None, None, None)
+            .unwrap();
+        list.link(viewport, 1.).unwrap();
+        let cap = list.stack.capacity();
+        let ptr = list.stack.as_ptr();
+        assert!(cap > 0);
+        assert!(list.stack.is_empty());
+
+        list.link(viewport, 1.).unwrap();
+        assert_eq!(list.stack.capacity(), cap);
+        assert_eq!(list.stack.as_ptr(), ptr);
+        assert!(list.stack.is_empty());
+
+        list.push(9, &raw(9, &[0.5f32.to_bits()]), None, None, None, None)
+            .unwrap();
+        assert!(list.link(viewport, 1.).is_err());
+        assert_eq!(list.stack.capacity(), cap);
+        assert_eq!(list.stack.as_ptr(), ptr);
+        assert!(list.stack.is_empty());
     }
 }

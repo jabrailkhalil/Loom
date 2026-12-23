@@ -155,6 +155,44 @@ final class ChartTests: XCTestCase {
         XCTAssertEqual(events, ["zoom 1704412800 4"])
     }
 
+    func testClickingTheTooltipOpensTheDayItNames() throws {
+        let screen = try open(chart: ["zoomable: true"])
+        screen.move(CGPoint(x: 200, y: 100), held: false)
+        screen.frame(size, scale: 1, time: 1)
+        let chart = ChartState.of(try XCTUnwrap(screen.runtime.root.children.first { $0.kind == .chart }))
+        let tooltip = try XCTUnwrap(chart.tooltip), point = CGPoint(x: tooltip.minX + 4, y: tooltip.midY)
+        XCTAssertLessThan(point.x, 150)
+        screen.move(point, held: false)
+        tap(screen, point)
+        XCTAssertEqual(events, ["zoom 1704240000 2"])
+        events = []
+        screen.frame(size, scale: 1, time: 2)
+        screen.move(CGPoint(x: 384, y: 300), held: false)
+        screen.frame(size, scale: 1, time: 3)
+        XCTAssertNil(chart.tooltip)
+        tap(screen, point)
+        XCTAssertNotEqual(events, ["zoom 1704240000 2"])
+    }
+
+    func testALoadingOrFailedChartTakesNoClicks() throws {
+        for reason in ["loading: true", "error: \"No data\""] {
+            let screen = try open(chart: ["zoomable: true", reason])
+            tap(screen, CGPoint(x: 200, y: 100))
+            XCTAssertEqual(events, [], reason)
+        }
+    }
+
+    func testClickingAnyPartOfABarZoomsIntoThatBar() throws {
+        for type in ["bars", "stackedBars"] {
+            let screen = try open(type: type, count: 7, chart: ["zoomable: true"])
+            for index in 0..<7 {
+                for part in [0.1, 0.4, 0.6, 0.9] { tap(screen, CGPoint(x: 16 + 368 * (Double(index) + part) / 7, y: 100)) }
+                XCTAssertEqual(events, [String](repeating: "zoom \(1_704_067_200 + index * 86_400) \(index)", count: 4), type)
+                events = []
+            }
+        }
+    }
+
     func testDraggingAcrossTheChartDoesNotZoom() throws {
         let screen = try open(chart: ["zoomable: true"])
         drag(screen, from: CGPoint(x: 100, y: 100), through: [CGPoint(x: 200, y: 100), CGPoint(x: 300, y: 100)])
@@ -228,6 +266,31 @@ final class ChartTests: XCTestCase {
         XCTAssertEqual(visible, ["y1"])
     }
 
+    private func previewShot(_ type: String, visible: [String]) throws -> Data {
+        let document = try LoomCompiler.compile("""
+        state days = [1704067200.0, 1704153600.0, 1704240000.0]
+        state series = [
+            ["id": "y0", "name": "Joined", "color": "#34C759", "values": [10.0, 50.0, 20.0]],
+            ["id": "y1", "name": "Left", "color": "#FF3B30", "values": [20.0, 40.0, 10.0]],
+            ["id": "y2", "name": "Banned", "color": "#2481CC", "values": [30.0, 25.0, 30.0]]
+        ]
+        state visible = []
+        ChartPreview(type: .\(type), series: series, x: days, visible: $visible).fillWidth()
+        """)
+        let screen = try Screen(document: document, title: "", size: CGSize(width: 300, height: 48), state: ["visible": .list(visible.map { .string($0) })])
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: file) }
+        XCTAssertTrue(try Desktop.run(screen, Options(["preview.loom", "--shot", file.path])))
+        return try Data(contentsOf: file)
+    }
+
+    func testGroupedBarPreviewFitsTheVisibleStack() throws {
+        let all = try previewShot("bars", visible: ["y0", "y1", "y2"]), filtered = try previewShot("bars", visible: ["y0", "y2"])
+        XCTAssertEqual(all, try previewShot("stackedBars", visible: ["y0", "y1", "y2"]))
+        XCTAssertEqual(filtered, try previewShot("stackedBars", visible: ["y0", "y2"]))
+        XCTAssertNotEqual(filtered, all)
+    }
+
     func testBarsOfGroupedAndStackedChartsFitThePlot() {
         let days = (0..<7).map { 1_704_067_200 + Double($0) * 86_400 }
         let data = ChartData(x: days, series: [
@@ -235,8 +298,11 @@ final class ChartTests: XCTestCase {
             ChartSeries(id: "y1", name: "Left", color: nil, darkColor: nil, values: [10, 30, 90, 20, 50, 40, 60])
         ])
         for type in [ChartType.bars, .stackedBars] {
-            let plane = ChartPlane(data, type, size: CGSize(width: 368, height: 175), range: 0...1, left: 0...200, right: nil, mask: [true, true])
-            let rects = plane.shapes().flatMap { $0.bars.map(\.rect) }
+            let plane = ChartPlane(data, type, size: CGSize(width: 368, height: 175), scale: 2, range: 0...1, left: 0...200, right: nil, weights: [1, 1])
+            let rects = plane.shapes(ChartShapes()).flatMap { shape -> [CGRect] in
+                guard case let .bars(rects) = shape.path else { return [] }
+                return rects
+            }
             XCTAssertEqual(rects.count, 14, "\(type)")
             for rect in rects {
                 XCTAssertGreaterThanOrEqual(rect.minX, 0, "\(type)")
@@ -245,5 +311,21 @@ final class ChartTests: XCTestCase {
                 XCTAssertLessThanOrEqual(rect.maxY, plane.size.height + 0.5, "\(type)")
             }
         }
+    }
+
+    func testHoveringAColumnLightsOnlyItsBars() {
+        let data = ChartData(x: [1, 2, 3], series: [
+            ChartSeries(id: "y0", name: "Joined", color: nil, darkColor: nil, values: [40, 80, 60]),
+            ChartSeries(id: "y1", name: "Left", color: nil, darkColor: nil, values: [10, 30, 90])
+        ])
+        let plane = ChartPlane(data, .bars, size: CGSize(width: 300, height: 100), scale: 2, range: 0...1, left: 0...100, right: nil, weights: [1, 1])
+        let layout = ChartShapes(), plain = plane.shapes(layout), hovered = plane.shapes(layout, hovered: 1)
+        XCTAssertEqual(plain.map(\.path), hovered.map(\.path))
+        XCTAssertEqual(plain.compactMap(\.highlight), [])
+        XCTAssertEqual(hovered.compactMap(\.highlight), plain.compactMap { shape in
+            guard case let .bars(rects) = shape.path else { return nil }
+            return .bars([rects[1]])
+        })
+        XCTAssertEqual(hovered.count, 2)
     }
 }

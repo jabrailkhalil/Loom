@@ -23,7 +23,7 @@ public struct LoomShaderInfo: Equatable {
 
     public init?(name: String, value: Value) {
         guard case let .record(r) = value, let source = r["source"]?.text, let kind = r["kind"]?.text else { return nil }
-        self.init(name: name, kind: kind, argCount: Int(r["args"]?.asDouble ?? 0), colorArgs: (r["colors"]?.asList ?? []).map { Int($0.asDouble ?? 0) }, source: source, line: Int(r["line"]?.asDouble ?? 1))
+        self.init(name: name, kind: kind, argCount: r["args"]?.asInt ?? 0, colorArgs: (r["colors"]?.asList ?? []).map { $0.asInt ?? 0 }, source: source, line: r["line"]?.asInt ?? 1)
     }
 }
 
@@ -45,17 +45,22 @@ public enum LoomShaderCode {
         var i = scanner.startIndex
         while i < scanner.endIndex {
             switch scanner.utf8[i] {
+            case 47:
+                if let end = scanner.matchComment(at: i) {
+                    i = end
+                    continue
+                }
             case 76:
                 if let matched = scanner.matchDeclaration(at: i, name: nameUTF8) {
                     kind = matched
                 }
             case 117:
                 if let index = scanner.matchArgsSubscript(at: i) {
-                    count = max(count, index + 1)
+                    count = max(count, min(index, 7) + 1)
                 }
             case 108:
                 if let index = scanner.matchLoomArg(at: i) {
-                    count = max(count, index + 1)
+                    count = max(count, min(index, 7) + 1)
                 } else if let index = scanner.matchLoomColor(at: i) {
                     colors.insert(index)
                 }
@@ -178,6 +183,20 @@ public enum LoomShaderCode {
         private static let loomArgWord = "loom_arg".utf8
         private static let loomColorWord = "loom_color".utf8
         private static let errorMarker = ": error: ".utf8
+
+        func matchComment(at index: Index) -> Index? {
+            guard let afterSlash = matchByte(47, at: index) else { return nil }
+            if var i = matchByte(47, at: afterSlash) {
+                while i < endIndex, utf8[i] != 10 { utf8.formIndex(after: &i) }
+                return i
+            }
+            guard var i = matchByte(42, at: afterSlash) else { return nil }
+            while i < endIndex {
+                if let afterStar = matchByte(42, at: i), let end = matchByte(47, at: afterStar) { return end }
+                utf8.formIndex(after: &i)
+            }
+            return i
+        }
 
         func matchDeclaration(at index: Index, name: String.UTF8View) -> String? {
             guard let afterPrefix = match(Self.loomPrefix, at: index) else { return nil }

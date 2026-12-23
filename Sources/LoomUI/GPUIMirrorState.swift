@@ -1,95 +1,20 @@
 #if (DEBUG || LOOM_BENCH) && os(macOS)
-import AppKit
-import IOSurface
-
-struct GPUILayerGeometry {
-    private final class Matrix {
-        let value: CATransform3D
-        init(_ value: CATransform3D) { self.value = value }
-    }
-
-    var bounds = CGRect.zero
-    var anchor = CGPoint(x: 0.5, y: 0.5)
-    var anchorZ: CGFloat = 0
-    var position = CGPoint.zero
-    var zPosition: CGFloat = 0
-    var isFlipped = false
-    var isDoubleSided = true
-    var isTransformLayer = false
-    private var own: Matrix?
-    private var below: Matrix?
-
-    var transformIsIdentity: Bool { own == nil }
-    var sublayerTransformIsIdentity: Bool { below == nil }
-
-    var transform: CATransform3D {
-        get { own?.value ?? CATransform3DIdentity }
-        set { own = CATransform3DIsIdentity(newValue) ? nil : Matrix(newValue) }
-    }
-
-    var sublayerTransform: CATransform3D {
-        get { below?.value ?? CATransform3DIdentity }
-        set { below = CATransform3DIsIdentity(newValue) ? nil : Matrix(newValue) }
-    }
-
-    init() {}
-
-    init(_ layer: CALayer, isTransformLayer: Bool) {
-        bounds = layer.bounds
-        anchor = layer.anchorPoint
-        position = layer.position
-        zPosition = layer.zPosition
-        isFlipped = layer.isGeometryFlipped
-        self.isTransformLayer = isTransformLayer
-        transform = layer.transform
-        sublayerTransform = layer.sublayerTransform
-        let plain = transformIsIdentity && sublayerTransformIsIdentity && !isTransformLayer
-        anchorZ = plain ? 0 : layer.anchorPointZ
-        isDoubleSided = plain || layer.isDoubleSided
-    }
-}
-
-final class GPUILayerContents {
-    let value: AnyObject
-    let image: CGImage?
-    let isSurface: Bool
-    let rect: CGRect
-    let center: CGRect
-    let gravity: LoomGravity
-    let scale: CGFloat
-    var isPrepared = false
-    var isRastered = false
-
-    var fills: Bool { gravity == .resize }
-
-    init?(_ shown: CALayer, model: CALayer) {
-        guard var value = shown.contents as AnyObject? else { return nil }
-        if shown !== model, CFGetTypeID(value) != CGImage.typeID, let own = model.contents as AnyObject? { value = own }
-        self.value = value
-        if CFGetTypeID(value) == CGImage.typeID {
-            image = (value as! CGImage)
-            isSurface = false
-        } else {
-            image = nil
-            isSurface = value is IOSurface
-        }
-        rect = shown.contentsRect
-        center = shown.contentsCenter
-        gravity = LoomGravity(shown.contentsGravity)
-        scale = shown.contentsScale
-    }
-}
+import LoomCore
 
 struct GPUILayerDrawing {
     let value: GPUIDrawing
     let size: CGSize
     let gravity: LoomGravity
 
-    init?(_ layer: CALayer, shown: CALayer) {
-        let kind = type(of: layer)
-        guard kind == TextLayer.self || kind == FlatLayer.self, let value = (layer as? LoomLayer)?.gpuiDrawing else { return nil }
+    init?(_ layers: GPUIMirrorLayers) {
+        let layer = layers.model, shown = layers.shown
+        let kind = type(of: layer), drawing: GPUIDrawing?
+        if kind == TextLayer.self || kind == FlatLayer.self { drawing = (layer as? LoomLayer)?.gpuiDrawing }
+        else if kind == LoomGPUIOverlay.self { drawing = (layer as? LoomGPUIOverlay)?.drawing }
+        else { return nil }
+        guard let value = drawing else { return nil }
         self.value = value
-        size = value.natural(shown)
+        size = value.natural(contentsScale: shown.contentsScale)
         gravity = LoomGravity(shown.contentsGravity)
     }
 }
@@ -111,7 +36,7 @@ final class GPUIColors {
     private var known: [ObjectIdentifier: (CGColor, UInt32)] = [:]
 
     func trim() {
-        if known.count > 4096 { known.removeAll(keepingCapacity: true) }
+        if GPUIMirrorStatePolicy.shouldTrimColors(count: known.count) { known.removeAll(keepingCapacity: true) }
     }
 
     func color(_ color: CGColor?) -> UInt32 {
@@ -125,20 +50,15 @@ final class GPUIColors {
 }
 
 final class GPUILayerStyle {
-    var cornerRadius: CGFloat = 0
-    var maskedCorners = CACornerMask(rawValue: 15)
-    var isContinuous = false
+    var corners: GPUILayerCorners
     var background: UInt32 = 0
     var borderWidth: CGFloat = 0
     var border: UInt32 = 0
     var shadow: GPUILayerShadow?
 
-    init(_ shown: CALayer, casts: Bool, colors: GPUIColors) {
-        cornerRadius = shown.cornerRadius
-        if cornerRadius > 0 {
-            maskedCorners = shown.maskedCorners
-            isContinuous = shown.loomContinuousCorners
-        }
+    init(_ layers: GPUIMirrorLayers, casts: Bool, colors: GPUIColors) {
+        let shown = layers.shown
+        corners = GPUILayerCorners(shown, radius: shown.cornerRadius)
         background = colors.color(shown.backgroundColor)
         borderWidth = shown.borderWidth
         if borderWidth > 0 { border = colors.color(shown.borderColor) }
@@ -151,79 +71,6 @@ final class GPUILayerStyle {
 }
 
 final class GPUILayerState {
-    struct Emitted {
-        var frame: UInt64
-        let opened: UInt64
-        var depth: Int
-        var items: Range<Int>
-        var natives: Range<Int>
-        var extent: CGRect
-        var isSnapped: Bool
-        var local: CGAffineTransform
-        var surface: CGAffineTransform
-        var clip: CGRect
-        var flipped: Bool
-        var unsupported: Int
-        var drawn: Int
-        var isEmpty: Bool { items.isEmpty && natives.isEmpty }
-        private var itemShift = 0
-        private var nativeShift = 0
-        private var move = CGPoint.zero
-        private let openedDepth: Int
-
-        init(frame: UInt64, opened: UInt64, depth: Int, items: Range<Int>, natives: Range<Int>, extent: CGRect, isSnapped: Bool, local: CGAffineTransform,
-             surface: CGAffineTransform, clip: CGRect, flipped: Bool, unsupported: Int, drawn: Int) {
-            self.frame = frame
-            self.opened = opened
-            self.depth = depth
-            openedDepth = depth
-            self.items = items
-            self.natives = natives
-            self.extent = extent
-            self.isSnapped = isSnapped
-            self.local = local
-            self.surface = surface
-            self.clip = clip
-            self.flipped = flipped
-            self.unsupported = unsupported
-            self.drawn = drawn
-        }
-
-        private mutating func shift(items count: Int, natives other: Int) {
-            items = items.lowerBound + count ..< items.upperBound + count
-            natives = natives.lowerBound + other ..< natives.upperBound + other
-            itemShift += count
-            nativeShift += other
-        }
-
-        mutating func reuse(in frame: UInt64, depth: Int, items first: Int, natives native: Int, local: CGAffineTransform, surface: CGAffineTransform, clip: CGRect, extent: CGRect) {
-            self.frame = frame
-            self.depth = depth
-            shift(items: first - items.lowerBound, natives: native - natives.lowerBound)
-            move.x += local.tx - self.local.tx
-            move.y += local.ty - self.local.ty
-            self.local = local
-            self.surface = surface
-            self.clip = clip
-            self.extent = extent
-        }
-
-        mutating func follow(_ parent: Emitted) {
-            guard frame == parent.opened else { return }
-            frame = parent.frame
-            shift(items: parent.itemShift, natives: parent.nativeShift)
-            let moves = depth == parent.openedDepth
-            depth += parent.depth - parent.openedDepth
-            guard moves else { return }
-            local.tx += parent.move.x
-            local.ty += parent.move.y
-            clip = clip.offsetBy(dx: parent.move.x, dy: parent.move.y)
-            extent = extent.offsetBy(dx: parent.move.x, dy: parent.move.y)
-            move.x += parent.move.x
-            move.y += parent.move.y
-        }
-    }
-
     private struct Clock {
         var epoch: Int
         var host: Double
@@ -231,7 +78,7 @@ final class GPUILayerState {
         var rate: Double
     }
 
-    let layer: CALayer
+    private(set) var layers: GPUIMirrorLayers
     var parent: GPUILayerState?
     var index = 0
     var children: [GPUILayerState] = []
@@ -243,13 +90,13 @@ final class GPUILayerState {
     var isRoot = false
     var checksBlend = true
     var checksOrder = true
-    var emitted: Emitted?
+    var emitted: GPUIEmission?
     var emittedOpacity: Float = 1
     var pushesTransform = false
     var shownImage: GPUIResource?
     var pendingImage: GPUIResource?
+    var preparedImage: GPUIResource?
 
-    private(set) var shown: CALayer
     private(set) var kind = GPUIMirrorKind.plain
     private(set) var isGlassContainer = false
     private(set) var isHostedGlass = false
@@ -276,9 +123,9 @@ final class GPUILayerState {
     var knownArea: CGRect??
     var spill: GPUILayerSpill?
 
-    var cornerRadius: CGFloat { style.cornerRadius }
-    var maskedCorners: CACornerMask { style.maskedCorners }
-    var isContinuous: Bool { style.isContinuous }
+    var corners: GPUILayerCorners { style.corners }
+    var cornerRadius: CGFloat { corners.radius }
+    var isContinuous: Bool { corners.isContinuous }
     var background: UInt32 { style.background }
     var borderWidth: CGFloat { style.borderWidth }
     var border: UInt32 { style.border }
@@ -288,33 +135,31 @@ final class GPUILayerState {
     var filter: String? {
         if readFilter { return knownFilter }
         readFilter = true
-        knownFilter = layer.compositingFilter.map { ($0 as? String) ?? ($0 as? CIFilter)?.name ?? "" }
+        knownFilter = layers.filterName
         return knownFilter
     }
 
     var blend: GPUIBlend? {
-        guard let filter else { return nil }
-        return filter == "softLightBlendMode" ? .softLight : filter == "CISoftLightBlendMode" ? .imageSoftLight : nil
+        GPUIMirrorStatePolicy.blend(for: filter, softLight: .softLight, imageSoftLight: .imageSoftLight)
     }
 
     var reach: LoomMotionReach {
         if let knownReach { return knownReach }
-        let reach = LoomMotionReach(layer, keys: layer.animationKeys() ?? [])
+        let reach = layers.motionReach
         knownReach = reach
         return reach
     }
 
     private var style: GPUILayerStyle {
         if let readStyle { return readStyle }
-        let style = GPUILayerStyle(shown, casts: shadowOpacity > 0, colors: colors)
+        let style = GPUILayerStyle(layers, casts: shadowOpacity > 0, colors: colors)
         readStyle = style
         return style
     }
 
-    init(_ layer: CALayer, colors: GPUIColors) {
-        self.layer = layer
+    init(layers: GPUIMirrorLayers, colors: GPUIColors) {
+        self.layers = layers
         self.colors = colors
-        shown = layer
         geometry = GPUILayerGeometry()
     }
 
@@ -332,15 +177,14 @@ final class GPUILayerState {
         stale = []
         readStyle = nil
         readFilter = false
-        isHidden = layer.isHidden && !isRoot
+        isHidden = GPUIMirrorStatePolicy.isHidden(layerHidden: layer.isHidden, isRoot: isRoot)
         spill = nil
         guard !isHidden else {
             isAnimated = false
             return
         }
         let classified = mirror.classify(layer)
-        kind = classified.kind
-        if kind == .plain, parent?.kind == .material, mirror.isSystemMaterial(layer) { kind = .backdrop }
+        kind = GPUIMirrorStatePolicy.kind(classified.kind, parent: parent?.kind, isSystemMaterial: mirror.isSystemMaterial(layer))
         isGlassContainer = classified.isGlassContainer
         isHostedGlass = layer is LoomGlassHostLayer
         isAnimated = !(layer.animationKeys()?.isEmpty ?? true)
@@ -353,7 +197,7 @@ final class GPUILayerState {
                 isUnusual = !GPUILayerTracks.isPending(layer)
             }
         }
-        shown = isAnimated && tracks == nil ? mirror.presented(layer, delay: delay) : layer
+        layers.shown = isAnimated && tracks == nil ? mirror.presented(layer, delay: delay) : layer
         opacity = shown.opacity
         let depth = geometry.zPosition
         geometry = GPUILayerGeometry(shown, isTransformLayer: kind == .transform)
@@ -361,7 +205,7 @@ final class GPUILayerState {
         masksToBounds = shown.masksToBounds
         let old = contents
         contents = kind == .native ? nil : GPUILayerContents(shown, model: layer)
-        drawing = GPUILayerDrawing(layer, shown: shown)
+        drawing = GPUILayerDrawing(layers)
         if !redraws, let old, let contents, old.value === contents.value {
             contents.isPrepared = old.isPrepared
             contents.isRastered = old.isRastered
@@ -406,7 +250,7 @@ final class GPUILayerState {
         }
         if stale.contains(.contents), kind != .native {
             contents = GPUILayerContents(layer, model: layer)
-            drawing = GPUILayerDrawing(layer, shown: layer)
+            drawing = GPUILayerDrawing(layers)
             spill = nil
         }
         if tracks != nil, !animate(in: mirror) { return false }
@@ -432,7 +276,7 @@ final class GPUILayerState {
     }
 
     private func retrack(in mirror: GPUIMirror) -> Bool {
-        guard kind == .plain || kind == .shape || kind == .gradient else { return false }
+        guard GPUIMirrorStatePolicy.canRetrack(kind: kind) else { return false }
         let animates = !(layer.animationKeys()?.isEmpty ?? true)
         let own = GPUILayerGeometry(layer, isTransformLayer: false)
         if own.zPosition != geometry.zPosition { parent?.checksOrder = true }
@@ -449,34 +293,35 @@ final class GPUILayerState {
         }
         isAnimated = animates
         isRedrawn = true
-        if let readStyle, readStyle.cornerRadius != layer.cornerRadius { self.readStyle = nil }
+        if let readStyle, readStyle.corners.radius != layer.cornerRadius { self.readStyle = nil }
         return true
     }
 
     private func time(in mirror: GPUIMirror) -> Double {
-        if let clock, clock.epoch == mirror.timing { return clock.local + (mirror.now - clock.host) * clock.rate }
-        let local = layer.convertTime(mirror.now, from: nil)
-        clock = Clock(epoch: mirror.timing, host: mirror.now, local: local, rate: layer.convertTime(mirror.now + 1, from: nil) - local)
-        return local
+        if let clock, clock.epoch == mirror.timing { return GPUIMirrorStatePolicy.clockValue(local: clock.local, host: clock.host, rate: clock.rate, now: mirror.now) }
+        let sample = GPUIMirrorStatePolicy.sampleClock(now: mirror.now) { layer.convertTime($0, from: nil) }
+        clock = Clock(epoch: mirror.timing, host: mirror.now, local: sample.value, rate: sample.rate)
+        return sample.value
     }
 
     private func animate(in mirror: GPUIMirror) -> Bool {
         guard let tracks, var sample = model else { return false }
         guard tracks.apply(at: time(in: mirror), to: &sample) else { return false }
         mirror.keepAnimating()
-        if geometry.bounds != sample.bounds || sample.cornerRadius != Double(cornerRadius) { isRedrawn = true }
-        if geometry.bounds != sample.bounds || sample.movesTransform || animatesTransform || sample.cornerRadius != Double(cornerRadius) { spill = nil }
+        let changes = GPUIMirrorStatePolicy.animationChanges(
+            boundsChanged: geometry.bounds != sample.bounds, cornerRadiusChanged: sample.cornerRadius != Double(cornerRadius),
+            movesTransform: sample.movesTransform, animatesTransform: animatesTransform)
+        if changes.redrawn { isRedrawn = true }
+        if changes.clearSpill { spill = nil }
         geometry.position = sample.position
         geometry.bounds = sample.bounds
         if sample.movesTransform || animatesTransform {
-            geometry.transform = sample.transform
+            geometry.transform = sample.matrix
         }
         animatesTransform = sample.movesTransform
         opacity = Float(sample.opacity)
         if sample.cornerRadius != Double(cornerRadius) {
-            readStyle?.cornerRadius = CGFloat(sample.cornerRadius)
-            readStyle?.maskedCorners = sample.cornerRadius > 0 ? layer.maskedCorners : CACornerMask(rawValue: 15)
-            readStyle?.isContinuous = sample.cornerRadius > 0 && layer.loomContinuousCorners
+            readStyle?.corners = GPUILayerCorners(layer, radius: CGFloat(sample.cornerRadius))
         }
         return true
     }
@@ -486,8 +331,8 @@ final class GPUILayerState {
         guard !isHidden else { return true }
         return kind == other.kind && isAnimated == other.isAnimated && opacity == other.opacity && geometry.bounds == other.geometry.bounds
             && geometry.position == other.geometry.position && geometry.anchor == other.geometry.anchor && geometry.zPosition == other.geometry.zPosition
-            && geometry.isFlipped == other.geometry.isFlipped && CATransform3DEqualToTransform(geometry.transform, other.geometry.transform)
-            && CATransform3DEqualToTransform(geometry.sublayerTransform, other.geometry.sublayerTransform)
+            && geometry.isFlipped == other.geometry.isFlipped && geometry.transform == other.geometry.transform
+            && geometry.sublayerTransform == other.geometry.sublayerTransform
             && masksToBounds == other.masksToBounds && cornerRadius == other.cornerRadius && maskedCorners == other.maskedCorners && isContinuous == other.isContinuous
             && background == other.background && borderWidth == other.borderWidth && border == other.border
             && contents?.value === other.contents?.value && drawing?.value === other.drawing?.value

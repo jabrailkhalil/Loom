@@ -1,6 +1,151 @@
 import AppKit
 import LoomCore
 
+public final class LoomMagnifyView: NSView {
+    private let interaction: LoomMagnifyInteraction
+    public private(set) var contentView: NSView
+    public var onLayout: (() -> Void)?
+    public var onRelease: ((NSEvent) -> Void)?
+    public var onMagnify: ((CGFloat) -> Void)? {
+        get { interaction.onMagnify }
+        set { interaction.onMagnify = newValue }
+    }
+    public var onSmartSize: ((NSSize) -> Void)? {
+        get { interaction.onSmartSize }
+        set { interaction.onSmartSize = newValue }
+    }
+
+    public var magnify: CGFloat { interaction.model.magnify }
+
+    public var maxMagnify: CGFloat {
+        get { interaction.model.maximum }
+        set { interaction.model.maximum = newValue }
+    }
+
+    public var minMagnify: CGFloat {
+        get { interaction.model.minimum }
+        set { interaction.model.minimum = newValue }
+    }
+
+    public var contentSize: NSSize {
+        get { interaction.model.contentSize }
+        set { if interaction.model.resize(to: newValue) { contentView.frame = interaction.model.centered(in: canvas) } }
+    }
+
+    public init(_ contentView: NSView, contentSize: NSSize) {
+        self.contentView = contentView
+        interaction = LoomMagnifyInteraction(contentSize: contentSize)
+        contentView.setFrameSize(contentSize)
+        contentView.wantsLayer = true
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = .clear
+        contentView.layer?.backgroundColor = .clear
+        addSubview(contentView)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    public var contentFrame: NSRect { interaction.model.unmagnified(contentView.frame) }
+
+    public var mouseInContent: Bool {
+        guard let window = window else { return false }
+        return contentView.frame.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
+
+    private var canvas: LoomMagnifyModel.Canvas {
+        LoomMagnifyModel.Canvas(size: frame.size, scale: window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+    }
+
+    public func swapView(_ newView: NSView) {
+        contentView.removeFromSuperview()
+        newView.removeFromSuperview()
+        contentView = newView
+        addSubview(newView)
+        resetMagnify()
+    }
+
+    public func resetMagnify() {
+        contentView.frame = interaction.reset(in: canvas)
+    }
+
+    public func zoomIn() { zoomAroundCenter(by: LoomMagnifyModel.step) }
+
+    public func zoomOut() { zoomAroundCenter(by: -LoomMagnifyModel.step) }
+
+    private func zoomAroundCenter(by delta: CGFloat) {
+        interaction.zoomAroundCenter(by: delta, from: contentView.frame, in: canvas, place: place)
+    }
+
+    public override func layout() {
+        super.layout()
+        updateLayout(size: frame.size, animated: false)
+        onLayout?()
+    }
+
+    public func updateLayout(size: NSSize, animated: Bool) {
+        if let target = interaction.model.layout(size, content: contentView.frame.size) { place(target, animated: animated) }
+    }
+
+    private func place(_ target: NSRect, animated: Bool) {
+        if animated { contentView.animator().frame = target } else { contentView.frame = target }
+    }
+
+    public override func magnify(with event: NSEvent) {
+        add(magnify: event.magnification, for: convert(event.locationInWindow, from: nil))
+        interaction.pinch(event.eventPhase, scale: canvas.scale)
+    }
+
+    public override func smartMagnify(with event: NSEvent) {
+        addSmart(for: convert(event.locationInWindow, from: nil))
+        interaction.smartMagnify(scale: canvas.scale)
+    }
+
+    public func addSmart(for location: NSPoint) {
+        add(magnify: interaction.model.smartStep(in: canvas), for: location, animated: true)
+    }
+
+    public func add(magnify delta: CGFloat, for location: NSPoint, animated: Bool = false) {
+        if let target = interaction.model.zoom(by: delta, at: location, from: contentView.frame, in: canvas) { place(target, animated: animated) }
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        interaction.model.press(at: convert(event.locationInWindow, from: nil), content: contentView.frame.origin)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        interaction.model.release()
+        if let onRelease { onRelease(event) } else { super.mouseUp(with: event) }
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        super.mouseDragged(with: event)
+        move(to: interaction.model.dragged(contentView.frame.origin, to: convert(event.locationInWindow, from: nil), in: canvas))
+    }
+
+    public override func scrollWheel(with event: NSEvent) {
+        switch interaction.model.wheel(event) {
+        case .ignore:
+            break
+        case let .zoom(delta):
+            add(magnify: delta, for: convert(event.locationInWindow, from: nil))
+            interaction.reportMagnify()
+        case let .scroll(forwards, pans):
+            if forwards { super.scrollWheel(with: event) }
+            if pans { move(to: interaction.model.scrolled(contentView.frame.origin, by: event, in: canvas)) }
+        }
+    }
+
+    private func move(to origin: NSPoint) {
+        if origin != contentView.frame.origin { contentView.setFrameOrigin(origin) }
+    }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil { interaction.detach() }
+    }
+}
+
 final class LoomRaisedAnchor {
     weak var element: Element?
     weak var source: CALayer?
@@ -24,16 +169,6 @@ final class LoomRaisedAnchor {
 }
 
 final class LoomScrollRaisedLayer: CALayer {}
-
-final class LoomOverMediaMark {
-    static let enabled = ProcessInfo.processInfo.environment["TG_LOOM_SCROLL_MEDIA_ORDER"] != "0"
-    weak var element: Element?
-    var suspended = false
-
-    init(_ e: Element) {
-        element = e
-    }
-}
 
 final class LoomRaisedView: NSView {
     enum Plane { case below, overMedia, above }
@@ -160,7 +295,7 @@ extension Renderer {
             return PlaneTarget(plane: .below, host: host, anchor: lowered[id])
         }
         guard let mark = overMedia[id], mark.element === e else { return nil }
-        mark.suspended = !Renderer.staysOverMedia(e)
+        mark.suspended = !LoomOverMediaMarks.staysOverMedia(e)
         guard !mark.suspended, let scroll = Renderer.raisingScroll(e) else { return nil }
         let anchor = scrollRaised[id].flatMap { $0.scroll === scroll ? $0 : nil }
         guard let host = anchor?.layer.superlayer ?? scrollRaisedHost?(scroll) else { return nil }
@@ -170,32 +305,16 @@ extension Renderer {
     private func loweredTarget(_ e: Element, _ existing: LoomRaisedAnchor?) -> CALayer? {
         var p = e.parent
         while let x = p {
-            if Renderer.liftStops(x) || x.style.aboveNatives || x.style.belowNatives { return nil }
+            if LoomOverMediaMarks.liftStops(x) || x.style.aboveNatives || x.style.belowNatives { return nil }
             p = x.parent
         }
         return existing?.layer.superlayer ?? loweredHost?()
     }
 
     private func raisedTarget(_ e: Element, _ existing: LoomRaisedAnchor?) -> (CALayer, CALayer?)? {
-        var scroll: Element?
-        var inList = false
-        var horizontal = false
-        var p = e.parent
-        while let x = p {
-            if x.kind == .list {
-                guard !inList, scroll == nil, raisedScrollHost != nil, liftsOverMedia, followsMedia else { return nil }
-                inList = true
-            } else if e.style.aboveNativesInScroll, x.kind == .hlist || (x.kind == .hscroll && !x.style.pager) {
-                guard scroll == nil, !inList else { return nil }
-                horizontal = true
-            } else if x.kind.isScroll || x.kind == .hlist {
-                guard scroll == nil, !horizontal, x.kind == .scroll else { return nil }
-                scroll = x
-            }
-            p = x.parent
-        }
-        guard let x = scroll else {
-            guard !inList, existing?.inScroll != true, let top = existing?.layer.superlayer ?? raisedHost?() else { return nil }
+        guard let space = LoomRaisedSpace(of: e, raisesInLists: raisedScrollHost != nil && liftsOverMedia && followsMedia) else { return nil }
+        guard case let .scroll(x) = space else {
+            guard existing?.inScroll != true, let top = existing?.layer.superlayer ?? raisedHost?() else { return nil }
             return (top, nil)
         }
         guard let host = raisedScrollHost, let s = x.renderObject as? ScrollLayer, !s.horizontal else { return nil }
@@ -205,162 +324,42 @@ extension Renderer {
     }
 
     static func raisingScroll(_ e: Element) -> Element? {
-        var p = e.parent
-        var found: Element?
-        while let x = p {
-            if found == nil {
-                if x.kind == .hscroll || x.kind == .hlist { return nil }
-                if x.kind == .scroll {
-                    guard let s = x.renderObject as? ScrollLayer, !s.horizontal, !x.style.aboveNatives else { return nil }
-                    found = x
-                }
-            } else if x.style.aboveNatives {
-                return nil
-            }
-            p = x.parent
-        }
-        return found
-    }
-
-    static func liftStops(_ parent: Element) -> Bool {
-        parent.isLazy || parent.kind.isScroll || parent.kind == .list || parent.kind == .hlist
-    }
-
-    static func keepsLiftedContent(_ s: ElementStyle) -> Bool {
-        s.pressScale == 1 && s.opacity >= 1 && s.scale == 1 && s.scaleX == 1 && s.scaleY == 1 && s.rotation == 0
-            && s.transform == .null && s.rotation3D == .null && s.cube == .null
-    }
-
-    static func outermostLiftBlocker(_ media: Element) -> Element? {
-        var found: Element?
-        var current = media
-        while let parent = current.parent, !liftStops(parent) {
-            if !keepsLiftedContent(parent.style) { found = parent }
-            current = parent
-        }
-        return found
-    }
-
-    static func staysOverMedia(_ e: Element) -> Bool {
-        var current = e
-        while let parent = current.parent, !liftStops(parent) {
-            if !keepsLiftedContent(parent.style) { return false }
-            var after = false
-            for s in parent.children {
-                if after, !s.style.hidden, containsMedia(s) { return false }
-                if s === current { after = true }
-            }
-            current = parent
-        }
-        return true
-    }
-
-    static func containsMedia(_ e: Element) -> Bool {
-        if e.kind == .media { return true }
-        for c in e.children where containsMedia(c) { return true }
-        return false
-    }
-
-    private func unmarkOverMedia(_ s: Element) {
-        if s.kind.isTransparent, !s.isLazy {
-            for c in s.children { unmarkOverMedia(c) }
-            return
-        }
-        let id = ObjectIdentifier(s)
-        guard overMedia[id]?.element === s else { return }
-        overMedia[id] = nil
-        s.touched = true
+        LoomRaisedSpace.overMedia(e) { ($0.renderObject as? ScrollLayer)?.horizontal == false }
     }
 
     func markOverMedia(_ media: Element) {
-        var rect = media.frame.offsetBy(dx: media.style.offsetX, dy: media.style.offsetY)
-        var current = media
-        var inScroll: Bool?
-        var blocker = Renderer.outermostLiftBlocker(media)
-        while let parent = current.parent, !Renderer.liftStops(parent) {
-            let siblings = parent.children
-            if siblings.count > 1, parent.kind != .fits, siblings.last !== current, let index = siblings.firstIndex(where: { $0 === current }) {
-                var start = index + 1
-                if blocker == nil {
-                    for i in stride(from: siblings.count - 1, to: index, by: -1) where !siblings[i].style.hidden && Renderer.containsMedia(siblings[i]) {
-                        start = i + 1
-                        break
-                    }
-                }
-                let kept = blocker == nil ? start : siblings.count
-                if !overMedia.isEmpty, kept > index + 1 {
-                    for s in siblings[(index + 1)..<kept] { unmarkOverMedia(s) }
-                }
-                if blocker == nil {
-                    for s in siblings[start...] where !markLifted(s, over: rect, media: media, inScroll: &inScroll) { return }
-                }
-            }
-            if !parent.kind.isTransparent {
-                rect = rect.offsetBy(dx: parent.frame.minX + parent.style.offsetX, dy: parent.frame.minY + parent.style.offsetY)
-            }
-            if parent === blocker { blocker = nil }
-            current = parent
-        }
-        if overMedia.count >= overMediaPrune {
-            overMedia = overMedia.filter { $0.value.element != nil }
-            overMediaPrune = max(256, overMedia.count * 2)
-        }
-    }
-
-    private func markLifted(_ s: Element, over rect: CGRect, media: Element, inScroll: inout Bool?) -> Bool {
-        let style = s.style
-        guard !style.hidden, s.kind != .spacer else { return true }
-        if s.kind.isTransparent, !s.isLazy {
-            for c in s.children where !markLifted(c, over: rect, media: media, inScroll: &inScroll) { return false }
-            return true
-        }
-        let frame = s.frame.offsetBy(dx: style.offsetX, dy: style.offsetY)
-        guard frame.width > 0, frame.height > 0, frame.intersects(rect) else { return true }
-        let id = ObjectIdentifier(s)
-        if overMedia[id]?.element === s { return true }
-        if inScroll == nil { inScroll = Renderer.raisingScroll(media) != nil }
-        guard inScroll == true else { return false }
-        overMedia[id] = LoomOverMediaMark(s)
-        s.touched = true
-        return true
+        overMedia.markContent(over: media) { Renderer.raisingScroll(media) != nil }
     }
 
     static func raisedScrollBounds(_ content: CALayer) -> CGRect {
-        var bounds = content.bounds
-        if let viewport = content.superlayer { bounds.size.height = max(bounds.height, viewport.bounds.height) }
-        return bounds
+        guard let viewport = content.superlayer else { return content.bounds }
+        return LoomMediaScrollGeometry.raisedBounds(documentBounds: content.bounds, containerBounds: viewport.bounds)
+    }
+
+    private static func frame(of element: Element, in space: CALayer) -> CGRect? {
+        guard let layer = element.renderObject as? CALayer, reaches(layer, space) else { return nil }
+        return layer.convert(layer.bounds, to: space)
     }
 
     @discardableResult
     func placeScrollRaised(_ a: LoomRaisedAnchor, animation: Double) -> Bool {
         guard let e = a.element, let scroll = a.scroll, let space = (scroll.renderObject as? ScrollLayer)?.content,
               let source = a.source, Renderer.reaches(source, space), a.layer.superlayer != nil else { return false }
-        let origin = space.convert(a.offset, from: source)
-        var clip = Renderer.raisedScrollBounds(space)
-        var radius: CGFloat = 0
-        var p = e.parent
-        while let x = p, x !== scroll {
-            if x.style.clip, let l = x.renderObject as? CALayer, Renderer.reaches(l, space) {
-                clip = l.convert(l.bounds, to: space)
-                radius = min(x.style.cornerRadius, min(clip.width, clip.height) / 2)
-                break
-            }
-            p = x.parent
-        }
-        if clip.isNull { clip = .zero }
-        a.origin = origin
-        a.clip = clip
-        let bounds = CGRect(x: clip.minX - origin.x, y: clip.minY - origin.y, width: clip.width, height: clip.height)
+        let placement = LoomRaisedPlacement(of: e, at: space.convert(a.offset, from: source), area: Renderer.raisedScrollBounds(space),
+                                            limit: nil, inScroll: true, until: scroll) { Renderer.frame(of: $0, in: space) }
+        a.origin = placement.origin
+        a.clip = placement.visible
+        let bounds = placement.bounds, position = placement.clip.origin
         let l = a.layer
         if l.bounds != bounds { l.bounds = bounds }
-        if l.cornerRadius != radius { l.cornerRadius = radius }
-        if l.position != clip.origin {
+        if l.cornerRadius != placement.cornerRadius { l.cornerRadius = placement.cornerRadius }
+        if l.position != position {
             let from = l.presentation()?.position ?? l.position
-            l.position = clip.origin
+            l.position = position
             if animation > 0 {
                 let move = CABasicAnimation(keyPath: "position")
                 move.fromValue = NSValue(point: from)
-                move.toValue = NSValue(point: clip.origin)
+                move.toValue = NSValue(point: position)
                 move.duration = animation
                 move.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 l.add(move, forKey: "position")
@@ -384,7 +383,7 @@ extension Renderer {
     func scrollRaisedHit(_ p: CGPoint, scroll: Element) -> Bool {
         for a in scrollRaised.values where a.scroll === scroll {
             guard let e = a.element, e.rendered, a.clip.contains(p) else { continue }
-            if Renderer.paintedHit(e, CGPoint(x: p.x - a.origin.x, y: p.y - a.origin.y)) { return true }
+            if LoomView.paintedHit(e, CGPoint(x: p.x - a.origin.x, y: p.y - a.origin.y)) { return true }
         }
         return false
     }
@@ -419,41 +418,22 @@ extension Renderer {
             space = root
         }
         guard Renderer.reaches(source, space) else { return false }
-        let origin = space.convert(a.offset, from: source)
-        var clip = a.inScroll ? Renderer.raisedScrollBounds(space) : space.bounds
-        var radius: CGFloat = 0
-        var viewport: CGRect?
-        var clipped = false
-        var p = e.parent
-        while let x = p {
-            if !clipped, x.style.clip, let l = x.renderObject as? CALayer, Renderer.reaches(l, space) {
-                clip = l.convert(l.bounds, to: space).intersection(space.bounds)
-                radius = min(x.style.cornerRadius, min(clip.width, clip.height) / 2)
-                clipped = true
-                if a.inScroll { break }
-            } else if !a.inScroll, x.kind == .hscroll || x.kind == .hlist, !x.style.pager, let l = x.renderObject as? CALayer, Renderer.reaches(l, space) {
-                let rect = l.convert(l.bounds, to: space)
-                viewport = viewport.map { $0.intersection(rect) } ?? rect
-            }
-            p = x.parent
-        }
-        if clip.isNull { clip = .zero }
-        a.origin = origin
-        let visible = viewport.map { clip.intersection($0) } ?? clip
-        a.clip = visible.isNull ? .zero : visible
-        let bounds = CGRect(x: clip.minX - origin.x, y: clip.minY - origin.y, width: clip.width, height: clip.height)
+        let area = a.inScroll ? Renderer.raisedScrollBounds(space) : space.bounds
+        let placement = LoomRaisedPlacement(of: e, at: space.convert(a.offset, from: source), area: area,
+                                            limit: space.bounds, inScroll: a.inScroll) { Renderer.frame(of: $0, in: space) }
+        a.origin = placement.origin
+        a.clip = placement.visible
+        let bounds = placement.bounds, position = placement.clip.origin, radius = placement.cornerRadius, maskFrame = placement.maskFrame
         let l = a.layer
-        let cut = viewport.map { !$0.contains(clip) } ?? false
-        let maskFrame = cut ? CGRect(x: a.clip.minX - origin.x, y: a.clip.minY - origin.y, width: a.clip.width, height: a.clip.height) : nil
-        let masks = clipped || a.inScroll || raisedClipsToRoot
+        let masks = placement.clipped || a.inScroll || raisedClipsToRoot
         if l.masksToBounds != masks {
             openPlacement(&open)
             l.masksToBounds = masks
         }
-        guard l.bounds != bounds || l.position != clip.origin || l.cornerRadius != radius || l.mask?.frame != maskFrame else { return true }
+        guard l.bounds != bounds || l.position != position || l.cornerRadius != radius || l.mask?.frame != maskFrame else { return true }
         openPlacement(&open)
         if l.bounds != bounds { l.bounds = bounds }
-        if l.position != clip.origin { l.position = clip.origin }
+        if l.position != position { l.position = position }
         if l.cornerRadius != radius { l.cornerRadius = radius }
         if let maskFrame {
             let mask = l.mask ?? CALayer()
@@ -488,24 +468,24 @@ extension Renderer {
     }
 
     static func dropRaised(_ l: CALayer, animation: Double, fade: Double) {
-        let retiring = max(fade, (l.sublayers ?? []).compactMap { $0.animation(forKey: "retire")?.duration }.max() ?? 0)
-        if retiring > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + retiring + 0.02) { l.removeFromSuperlayer() }
-            return
-        }
-        guard animation > 0, l.sublayers?.isEmpty == false else {
+        let sublayers = l.sublayers ?? []
+        let retiring = sublayers.compactMap { $0.animation(forKey: "retire")?.duration }
+        switch LoomRaisedRetirement(animation: animation, fade: fade, retiring: retiring, empty: sublayers.isEmpty) {
+        case let .remove(delay):
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { l.removeFromSuperlayer() }
+        case .removeNow:
             l.removeFromSuperlayer()
-            return
+        case let .fadeOut(duration):
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = l.presentation()?.opacity ?? l.opacity
+            fade.toValue = 0
+            fade.duration = duration
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { l.removeFromSuperlayer() }
+            l.opacity = 0
+            l.add(fade, forKey: "retire")
+            CATransaction.commit()
         }
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = l.presentation()?.opacity ?? l.opacity
-        fade.toValue = 0
-        fade.duration = animation
-        CATransaction.begin()
-        CATransaction.setCompletionBlock { l.removeFromSuperlayer() }
-        l.opacity = 0
-        l.add(fade, forKey: "retire")
-        CATransaction.commit()
     }
 
     func raisedFrame(_ l: CALayer, frame: CGRect) -> CGRect? {
@@ -528,43 +508,19 @@ extension Renderer {
     func raisedHit(_ p: CGPoint, in top: CALayer) -> Bool {
         for a in raised.values where a.layer.superlayer === top {
             guard let e = a.element, e.rendered, a.clip.contains(p) else { continue }
-            if Renderer.paintedHit(e, CGPoint(x: p.x - a.origin.x, y: p.y - a.origin.y)) { return true }
+            if LoomView.paintedHit(e, CGPoint(x: p.x - a.origin.x, y: p.y - a.origin.y)) { return true }
         }
         return false
-    }
-
-    static func paintedHit(_ e: Element, _ p: CGPoint) -> Bool {
-        let s = e.style
-        if s.hitThrough || s.hidden || s.opacity <= 0 { return false }
-        if e.kind.isTransparent { return e.children.contains { paintedHit($0, p) } }
-        var p = p
-        if e.hitFlags & LoomView.hitPosed != 0 {
-            guard let q = LoomView.unpose(e, p) else { return false }
-            p = q
-        }
-        let f = e.frame
-        if s.clip && !f.contains(p) { return false }
-        let inner = CGPoint(x: p.x - f.minX, y: p.y - f.minY)
-        if e.children.contains(where: { paintedHit($0, inner) }) { return true }
-        guard f.contains(p), LoomView.inHitShape(e, inner) else { return false }
-        return paintsItself(e)
-    }
-
-    static func paintsItself(_ e: Element) -> Bool {
-        let s = e.style
-        switch e.kind {
-        case .spacer:
-            return false
-        case .vstack, .hstack, .zstack, .list, .hlist, .grid, .wrap, .fits:
-            return s.background != nil || s.borderWidth > 0 || s.shadow > 0 || s.hasEffects || s.onTap != nil
-        default:
-            return true
-        }
     }
 }
 
 extension LoomView {
     static let belowPlaneZ: CGFloat = -1000
+
+    public func mountedMediaDocument(for scroll: Element) -> NSView? {
+        guard let container = mediaContainers[ObjectIdentifier(scroll)], container.superview === self else { return nil }
+        return container.document
+    }
 
     func raisedLayerHost(forLift: Bool = false, below: Bool = false) -> LoomRaisedView {
         if !forLift, let view = below ? belowView : raisedView { return view }
@@ -592,29 +548,38 @@ extension LoomView {
     }
 
     @discardableResult
-    private func prunePlane(below: Bool, delay: Double, tries: Int = 20) -> Bool {
-        guard let view = below ? belowView : raisedView, below ? renderer.lowered.isEmpty : renderer.raised.isEmpty else { return false }
-        if view.subviews.isEmpty, view.content.sublayers?.isEmpty != false {
+    private func prunePlane(below: Bool, delay: Double, tries: Int = LoomRaisedPrune.tries) -> Bool {
+        guard let view = below ? belowView : raisedView else { return false }
+        let used = below ? !renderer.lowered.isEmpty : !renderer.raised.isEmpty
+        switch LoomRaisedPrune(used: used, empty: view.subviews.isEmpty && view.content.sublayers?.isEmpty != false, delay: delay, tries: tries) {
+        case .keep:
+            return false
+        case .remove:
             view.removeFromSuperview()
             if below { belowView = nil } else { raisedView = nil }
             return true
-        }
-        if tries > 0 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.05) { [weak self] in
-                self?.prunePlane(below: below, delay: 0.1, tries: tries - 1)
+        case let .retry(wait, tries):
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+                self?.prunePlane(below: below, delay: LoomRaisedPrune.retryDelay, tries: tries)
             }
+            return false
         }
-        return false
     }
 
     func raiseAboveNatives() {
         guard let v = raisedView, v.superview === self else { return }
         let lift = reorder?.lift?.host ?? dropShield.flatMap { $0.superview === self ? $0 : nil }
-        if let lift {
-            guard let i = subviews.firstIndex(of: v), let j = subviews.firstIndex(of: lift), i != j - 1 else { return }
-            addSubview(v, positioned: .below, relativeTo: lift)
-        } else if subviews.last !== v {
-            addSubview(v, positioned: .above, relativeTo: nil)
+        restack(v, below: lift)
+    }
+
+    private func restack(_ view: NSView, below ceiling: NSView?) {
+        let views = subviews
+        guard let index = views.firstIndex(of: view) else { return }
+        let limit = ceiling.flatMap { views.firstIndex(of: $0) }
+        guard ceiling == nil || limit != nil, let move = LoomScrollPlane.move(from: index, below: limit, count: views.count) else { return }
+        switch move {
+        case let .below(neighbour): addSubview(view, positioned: .below, relativeTo: views[neighbour])
+        case .top: addSubview(view, positioned: .above, relativeTo: nil)
         }
     }
 
@@ -669,13 +634,7 @@ extension LoomView {
     }
 
     private func keepAboveNatives(_ c: NSView) {
-        let ceiling = raisedView.flatMap { $0.superview === self ? $0 : nil } ?? reorder?.lift?.host
-        if let ceiling {
-            guard let i = subviews.firstIndex(of: c), let j = subviews.firstIndex(of: ceiling), i != j - 1 else { return }
-            addSubview(c, positioned: .below, relativeTo: ceiling)
-        } else if subviews.last !== c {
-            addSubview(c, positioned: .above, relativeTo: nil)
-        }
+        restack(c, below: raisedView.flatMap { $0.superview === self ? $0 : nil } ?? reorder?.lift?.host)
     }
 
     func pruneScrollRaisedViews(retry: Bool) {
@@ -693,5 +652,118 @@ extension LoomView {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             self?.pruneScrollRaisedViews(retry: false)
         }
+    }
+}
+
+final class LoomMediaScrollContainer: NSView {
+    final class Document: NSView, LoomMediaStackHost {
+        override var isFlipped: Bool { true }
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            let view = super.hitTest(point)
+            return view === self ? nil : view
+        }
+        override func isAccessibilityElement() -> Bool { false }
+
+        weak var overlay: NSView?
+        var raised: LoomRaisedView?
+        private let stack = LoomMediaScrollStack()
+
+        var stackedItems: [NSView] { subviews }
+        var raisedItem: NSView? { raised }
+        var overlayItem: NSView? { overlay }
+        func holds(_ view: NSView) -> Bool { view.superview === self }
+        func isRaised(_ view: NSView) -> Bool { view is LoomRaisedView }
+        func isAbove(_ view: NSView) -> Bool { (view as? LoomRaisedView)?.plane == .above }
+
+        func place(_ view: NSView, below ceiling: NSView?) {
+            addSubview(view, positioned: ceiling == nil ? .above : .below, relativeTo: ceiling)
+        }
+
+        func addMedia(_ view: NSView) {
+            autoreleasepool { stack.add(media: view, to: self) }
+        }
+
+        func raisedLayer(owner: LoomView, scroll: Element) -> CALayer {
+            if let raised, holds(raised) {
+                raised.scroll = scroll
+                return raised.content
+            }
+            let v = raised ?? LoomRaisedView(frame: bounds, plane: .overMedia)
+            v.owner = owner
+            v.scroll = scroll
+            v.fit(bounds)
+            raised = v
+            stack.raise(v, in: self)
+            return v.content
+        }
+
+        func follow(_ content: CALayer) {
+            guard let followed = LoomMediaScrollContainerPolicy.follow(contentOrigin: content.position, contentSize: content.bounds.size, currentFrame: frame) else { return }
+            frame = followed
+            raised?.fit(bounds)
+        }
+
+        func pruneRaised(live: Bool) {
+            guard let v = raised, LoomMediaScrollPolicy.pruneRaisedDecision(live: live, empty: v.content.sublayers?.isEmpty != false) else { return }
+            v.removeFromSuperview()
+            raised = nil
+        }
+
+        override func didAddSubview(_ subview: NSView) {
+            super.didAddSubview(subview)
+            stack.added(subview, to: self)
+        }
+    }
+
+    let document = Document()
+    var followedOpacity: Float?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+        document.wantsLayer = true
+        document.clipsToBounds = false
+        document.layer?.masksToBounds = false
+        addSubview(document)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let view = super.hitTest(point)
+        return view === self ? nil : view
+    }
+    override func isAccessibilityElement() -> Bool { false }
+
+    var raisedBounds: CGRect {
+        LoomMediaScrollGeometry.raisedBounds(documentBounds: document.bounds, containerBounds: bounds)
+    }
+
+    private var visibleMask: CALayer?
+
+    func place(frame: CGRect, content: CALayer) {
+        if LoomMediaScrollMaskPlan.shouldUpdateFrame(current: self.frame, next: frame) { self.frame = frame }
+        document.follow(content)
+        document.raised?.fit(document.bounds)
+    }
+
+    func clip(to geometry: LoomMediaScrollGeometry) {
+        guard let layer else { return }
+        let visible = geometry.visibleClipMask(in: layer.bounds)
+        guard LoomMediaScrollMaskPlan.shouldKeepMask(visibleRect: visible), let visible else {
+            if layer.mask != nil { layer.mask = nil }
+            visibleMask = nil
+            return
+        }
+        let mask = visibleMask ?? CALayer()
+        visibleMask = mask
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.backgroundColor = CGColor(gray: 0, alpha: 1)
+        mask.frame = visible
+        if layer.mask !== mask { layer.mask = mask }
+        CATransaction.commit()
     }
 }

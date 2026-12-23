@@ -56,6 +56,12 @@ Call `LoomShaders.register(bundle: .module)` once before a screen uses it, then 
 - `MetalView` output is clipped to the view's `cornerRadius`.
 - Native controls (switches, text fields, hosted media) are views above the layer tree and are never shaded.
 
+## LoomDesktop
+
+GPUI gives a host no way to run its own shaders on Windows, so LoomDesktop draws the built-in `MetalView` fills on the CPU on every desktop system. `gradient`, `aurora` and `meshGradient` are evaluated on a 128 × 128 grid that GPUI scales to the view, within 2 levels of the shader's colours. `blob` is a path. A frame evaluates at most 16 such grids; further views start with 16 × 16 points, and those that stay still sharpen in the next frames.
+
+`clock:`, `passes:` and `animatesArgs:` are ignored. An animated fill runs at normal speed, also in Low Power Mode, and stands still with Reduce Motion. With `.mask(image:)` a fill is not drawn. Shaders over a view's content, `atlas`, `quad` and custom Metal are not drawn: the view stays plain.
+
 ## Watchdog
 
 Each draw reads the command buffer's GPU time. Three frames in a row over budget, 8 ms at app trust and 2 ms below it, switch that shader off for that library and show the plain view.

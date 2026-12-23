@@ -97,6 +97,23 @@ final class KeyRoutingTests: XCTestCase {
         XCTAssertEqual(slot(view, "log"), .list([]))
     }
 
+    func testRoutedGameKeysReportAutoRepeat() throws {
+        let view = try make("""
+        state presses = 0
+        state repeats = 0
+        VStack { Text("game") }
+        on key(name, mods, repeated) { if repeated { repeats += 1 } else { presses += 1 } }
+        """)
+        for repeated in [false, true] {
+            let right = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+                                                       characters: "\u{f703}", charactersIgnoringModifiers: "\u{f703}", isARepeat: repeated, keyCode: 124))
+            view.routeGameKey(right, down: true)
+        }
+        view.updateNow()
+        XCTAssertEqual(slot(view, "presses"), .int(1))
+        XCTAssertEqual(slot(view, "repeats"), .int(1))
+    }
+
     func testTabActivatesOnlyTheChosenViewThatFitsAlternative() throws {
         let view = try make("""
         state activated = []
@@ -173,6 +190,23 @@ final class KeyRoutingTests: XCTestCase {
         XCTAssertTrue(view.automationKey("space"))
         view.updateNow()
         XCTAssertEqual(slot(view, "log"), .list([.string("dismiss"), .string("return"), .string("next")]))
+    }
+
+    func testHidingTheFocusedButtonReleasesFocus() throws {
+        for hidden in ["Button(\"Send\") { sent += 1; done = true }.hidden(done)", "HStack { Button(\"Send\") { sent += 1; done = true } }.hidden(done)"] {
+            let view = try make("""
+            state sent = 0
+            state done = false
+            VStack { \(hidden); Button("Next") { } }
+            """)
+            XCTAssertTrue(view.automationKey("tab"))
+            XCTAssertTrue(view.automationKey("space"))
+            view.updateNow()
+            XCTAssertNil(view.focused, hidden)
+            XCTAssertTrue(view.automationKey("space"))
+            view.updateNow()
+            XCTAssertEqual(slot(view, "sent"), .int(1), hidden)
+        }
     }
 }
 
@@ -358,5 +392,30 @@ final class ShortcutKeyRoutingTests: XCTestCase {
         XCTAssertFalse(view.control(input, textView: NSTextView(), doCommandBy: #selector(NSResponder.moveUp(_:))))
         view.updateNow()
         XCTAssertEqual(slot(view, "log"), .list([]))
+    }
+
+    func testKeysTypedIntoSearchAndTokenFieldsReachTheDocument() throws {
+        let (window, view) = try make("""
+        state query = ""
+        state name = ""
+        state log = []
+        VStack { SearchField("Search", text: $query).id("search"); TokenField("Add", text: $name, tokens: []).id("tokens") }
+        on fieldKey(name, id) { log.append(name + ":" + id) }
+        """)
+        func press(_ id: String) throws {
+            let editor = try XCTUnwrap(view.textInputResponder(id: id) as? NSTextView)
+            XCTAssertTrue(window.makeFirstResponder(editor))
+            for selector in [#selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)), #selector(NSResponder.insertTab(_:)), #selector(NSResponder.moveLeft(_:))] {
+                editor.doCommand(by: selector)
+            }
+            view.updateNow()
+        }
+        try press("search")
+        try press("tokens")
+        XCTAssertEqual(slot(view, "log"), .list([]))
+        view.routesShortcutKeys = true
+        try press("search")
+        try press("tokens")
+        XCTAssertEqual(slot(view, "log"), .list(["up:search", "down:search", "tab:search", "up:tokens", "down:tokens", "tab:tokens"].map { .string($0) }))
     }
 }

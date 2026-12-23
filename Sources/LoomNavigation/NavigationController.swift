@@ -4,7 +4,8 @@ import LoomCoreAnimation
 
 public final class LoomNavigationController<Screen: AnyObject> {
     public let stage: LoomNavigationStage
-    public private(set) var screens: [Screen]
+    private var stack: ScreenStack<Screen>
+    public var screens: [Screen] { stack.screens }
     public private(set) var displayed: Screen
     public var previous: Screen? { screens.dropLast().last }
     public var locked = false
@@ -24,7 +25,7 @@ public final class LoomNavigationController<Screen: AnyObject> {
     private var focus: [ObjectIdentifier: Focus] = [:]
 
     public init(root: Screen) {
-        screens = [root]
+        stack = ScreenStack(root: root)
         displayed = root
         stage = LoomNavigationStage(frame: .zero)
     }
@@ -35,23 +36,19 @@ public final class LoomNavigationController<Screen: AnyObject> {
     }
 
     public func insert(_ screen: Screen, at index: Int) {
-        if let old = screens.firstIndex(where: { $0 === screen }) { screens.remove(at: old) }
-        screens.insert(screen, at: max(0, min(index, screens.count)))
+        stack.insert(screen, at: index)
     }
 
     @discardableResult
     public func remove(_ screen: Screen) -> Bool {
-        guard let index = screens.firstIndex(where: { $0 === screen }) else { return false }
-        screens.remove(at: index)
+        guard stack.remove(screen) else { return false }
         forgetFocus(for: screen)
         return true
     }
 
     @discardableResult
     public func truncate(to count: Int) -> [Screen] {
-        guard (0..<screens.count).contains(count) else { return [] }
-        let removed = Array(screens.dropFirst(count))
-        screens.removeLast(removed.count)
+        let removed = stack.truncate(to: count)
         for screen in removed { forgetFocus(for: screen) }
         return removed
     }
@@ -62,19 +59,15 @@ public final class LoomNavigationController<Screen: AnyObject> {
 
     @discardableResult
     public func pop() -> Screen? {
-        guard screens.count > 1 else { return nil }
-        let screen = screens.removeLast()
+        guard let screen = stack.pop() else { return nil }
         forgetFocus(for: screen)
         return screen
     }
 
     @discardableResult
     public func replace(with screen: Screen, above root: Screen) -> [Screen] {
-        let removed = screens.filter { $0 !== root && $0 !== screen }
-        screens = screen === root ? [root] : [root, screen]
-        for screen in removed {
-            forgetFocus(for: screen)
-        }
+        let removed = stack.replace(with: screen, above: root)
+        for screen in removed { forgetFocus(for: screen) }
         return removed
     }
 
@@ -275,10 +268,9 @@ public final class LoomNavigationStage: NSView {
 
     @discardableResult
     public func layoutHeaders(_ headers: [Header], x: CGFloat, width: CGFloat, place: (NSView, NSRect) -> Void) -> CGFloat {
-        var reserved: CGFloat = 0
-        var bottom: CGFloat = 0
+        var rows = LoomHeaderRows()
         for header in headers {
-            let top = max(reserved, bottom)
+            let top = rows.add(height: header.height, realHeight: header.realHeight)
             let dismissal = header.view.layer?.animation(forKey: Self.positionKey)?.delegate as? AnimationCompletion
             dismissal?.completion = nil
             if header.view.superview !== self {
@@ -288,24 +280,19 @@ public final class LoomNavigationStage: NSView {
             if let dismissal, header.view.layer?.animation(forKey: Self.positionKey)?.delegate === dismissal {
                 header.view.layer?.removeAnimation(forKey: Self.positionKey)
             }
-            bottom = top + header.realHeight
-            reserved += header.height
         }
-        return max(0, bottom - reserved)
+        return rows.overflow
     }
 
     public static func dismissHeader(_ view: NSView, height: CGFloat, animated: Bool) {
         let motion = headerMotion
-        guard animated, motion.duration > 0, let layer = view.layer else {
+        guard animated, motion.duration > 0, let layer = view.layer,
+              let travel = LoomHeaderRows.dismissal(top: view.frame.minY, height: height) else {
             view.removeFromSuperview()
             return
         }
         let from = layer.position
-        let to = NSPoint(x: from.x, y: from.y - height - view.frame.minY)
-        guard from != to else {
-            view.removeFromSuperview()
-            return
-        }
+        let to = NSPoint(x: from.x, y: from.y - travel)
         let animation = CABasicAnimation(keyPath: "position")
         animation.fromValue = NSValue(point: from)
         animation.toValue = NSValue(point: to)
@@ -358,18 +345,17 @@ public final class LoomNavigationStage: NSView {
     }
 
     public static func pageX(_ x: CGFloat, width: CGFloat, in containerWidth: CGFloat) -> CGFloat {
-        NavigationLayout.evaluate("axis", [.double(x), .double(width), .double(containerWidth), .bool(rightToLeft)]).dimension("x")
+        NavigationLayout.pageX(x, width: width, in: containerWidth, rightToLeft: rightToLeft)
     }
 
     public static var sectionMotion: LoomSectionMotion?
 
     public static func retreat(width: CGFloat, fullSlide: Bool) -> CGFloat {
-        NavigationLayout.evaluate("retreat", [.double(width), .bool(fullSlide), sectionMotion?.shift.map { .double($0) } ?? .null]).dimension("x")
+        NavigationLayout.retreat(width: width, fullSlide: fullSlide, shift: sectionMotion?.shift)
     }
 
     public static func swipePosition(delta: CGFloat, width: CGFloat, activeX: CGFloat, previousX: CGFloat, fullSlide: Bool) -> (position: CGFloat, previous: CGFloat, opacity: Float) {
-        let frame = NavigationLayout.evaluate("swipe", [.double(delta), .double(width), .double(activeX), .double(previousX), .bool(fullSlide)])
-        return (frame.dimension("position"), frame.dimension("previous"), Float(frame.dimension("opacity")))
+        NavigationLayout.swipePosition(delta: delta, width: width, activeX: activeX, previousX: previousX, fullSlide: fullSlide)
     }
 
     public static func move(_ view: NSView, to x: CGFloat, duration: CFTimeInterval, animated: Bool = true, curve: CAMediaTimingFunctionName? = nil, timing: CAMediaTimingFunction? = nil, completion: ((Bool) -> Void)? = nil) {
@@ -384,30 +370,29 @@ public final class LoomNavigationStage: NSView {
             completion?(true)
             return
         }
-        let moving = layer.animation(forKey: positionKey) != nil
-        let from = moving ? layer.presentation()?.frame.minX ?? origin.x : origin.x
-        guard let plan = LoomBasicAnimation(from: Double(from), to: Double(x), duration: duration, animated: animated) else {
-            if moving && (!animated || !duration.isFinite || duration <= 0 || target != origin) {
-                layer.removeAnimation(forKey: positionKey)
-            }
-            view.setFrameOrigin(target)
+        let change = LoomStageChange(from: Double(origin.x), to: Double(x), running: layer.animation(forKey: positionKey) != nil,
+                                     shown: layer.presentation().map { Double($0.frame.minX) }, duration: duration, animated: animated)
+        if case .stop = change { layer.removeAnimation(forKey: positionKey) }
+        view.setFrameOrigin(target)
+        guard case let .run(plan) = change else {
             completion?(true)
             return
         }
         let offset = NSPoint(x: CGFloat(plan.from - plan.to), y: 0)
-        view.setFrameOrigin(target)
         animate(layer, key: positionKey, from: NSValue(point: offset), to: NSValue(point: .zero), duration: plan.duration, curve: curve, timing: timing, additive: true, completion: completion)
     }
 
     public static func fade(_ view: NSView, to value: Float, duration: CFTimeInterval, animated: Bool = true, curve: CAMediaTimingFunctionName? = nil, timing: CAMediaTimingFunction? = nil) {
         guard value.isFinite, let layer = view.layer else { return }
         let target = min(1, max(0, value))
-        let moving = layer.animation(forKey: opacityKey) != nil
-        let from = moving ? layer.presentation()?.opacity ?? layer.opacity : layer.opacity
-        if let plan = LoomBasicAnimation(from: Double(from), to: Double(target), duration: duration, animated: animated) {
+        switch LoomStageChange(from: Double(layer.opacity), to: Double(target), running: layer.animation(forKey: opacityKey) != nil,
+                               shown: layer.presentation().map { Double($0.opacity) }, duration: duration, animated: animated) {
+        case let .run(plan):
             animate(layer, key: opacityKey, from: Float(plan.from), to: Float(plan.to), duration: plan.duration, curve: curve, timing: timing)
-        } else if moving && (!animated || !duration.isFinite || duration <= 0 || target != layer.opacity) {
+        case .stop:
             layer.removeAnimation(forKey: opacityKey)
+        case .keep:
+            break
         }
         layer.opacity = target
     }
@@ -419,16 +404,7 @@ public final class LoomNavigationStage: NSView {
             animation.duration = duration
             animation.timingFunction = timing
         } else {
-            let spring = CASpringAnimation(keyPath: keyPath ?? key)
-            spring.mass = 3
-            let style = NavigationLayout.metrics
-            spring.stiffness = style.dimension("stiffness")
-            spring.damping = style.dimension("damping")
-            spring.initialVelocity = 0
-            spring.duration = style.dimension("duration")
-            spring.speed = Float(spring.duration / duration)
-            spring.timingFunction = CAMediaTimingFunction(name: .init(rawValue: NavigationLayout.metrics.layoutName("springCurve")))
-            animation = spring
+            animation = CASpringAnimation.navigation(keyPath: keyPath ?? key, duration: duration)
         }
         animation.fromValue = from
         animation.toValue = to
@@ -436,5 +412,204 @@ public final class LoomNavigationStage: NSView {
         animation.delegate = completion.map(AnimationCompletion.init)
         animation.isAdditive = additive
         layer.add(animation, forKey: key)
+    }
+}
+
+extension LoomSwipeTracker {
+    public init?(_ event: NSEvent, inverted: Bool) {
+        guard event.type == .scrollWheel, event.phase == .began, Self.begins(scrollingDeltaX: event.scrollingDeltaX, scrollingDeltaY: event.scrollingDeltaY) else { return nil }
+        self.init(fingerDelta: Self.fingerDelta(scrollingDeltaX: event.scrollingDeltaX, inverted: inverted, rightToLeft: LoomNavigationStage.rightToLeft), at: event.timestamp)
+    }
+
+    public func advanced(by event: NSEvent?, inverted: Bool, width: CGFloat, flings: Bool) -> Self? {
+        guard let event, event.type == .scrollWheel else { return aborted }
+        if event.phase == .ended || event.phase == .cancelled {
+            return ending(width: width, at: event.timestamp, cancelled: event.phase == .cancelled, flings: flings)
+        }
+        guard event.phase == .changed else { return nil }
+        var result = self
+        result.track(fingerDelta: Self.fingerDelta(scrollingDeltaX: event.scrollingDeltaX, inverted: inverted, rightToLeft: LoomNavigationStage.rightToLeft), at: event.timestamp)
+        return result
+    }
+}
+
+public extension LoomNavigationStage {
+    static func installLayoutTokens(_ tokens: [String: Int]) {
+        NavigationLayout.install(tokens)
+    }
+}
+
+public struct LoomPageMotion {
+    public var duration: CFTimeInterval
+    public var timing: CAMediaTimingFunction?
+
+    public init(duration: CFTimeInterval, timing: CAMediaTimingFunction?) {
+        self.duration = duration
+        self.timing = timing
+    }
+}
+
+extension LoomStageGeometry {
+    public func motion(base: CFTimeInterval) -> LoomPageMotion {
+        if let section = LoomNavigationStage.sectionMotion {
+            return LoomPageMotion(duration: section.duration, timing: section.timing)
+        }
+        return LoomPageMotion(duration: scaled(base), timing: nil)
+    }
+}
+
+extension LoomTransitionPlan {
+    public init(isPush: Bool, geometry: LoomStageGeometry, incoming: LoomPageMetrics, outgoing: LoomPageMetrics, outgoingX: CGFloat, interactiveX: CGFloat?) {
+        self.init(isPush: isPush, geometry: geometry, incoming: incoming, outgoing: outgoing, outgoingX: outgoingX,
+                  interactiveX: interactiveX, shift: LoomNavigationStage.sectionMotion?.shift)
+    }
+}
+
+public struct LoomPage {
+    public let view: NSView
+    public let backdrop: NSView
+    public var metrics: LoomPageMetrics
+    public var opaque: Bool { metrics.opaque }
+
+    public init(view: NSView, backdrop: NSView, opaque: Bool) {
+        self.view = view
+        self.backdrop = backdrop
+        self.metrics = LoomPageMetrics(opaque: opaque)
+    }
+}
+
+extension LoomNavigationStage {
+    public func logicalX(of page: NSView) -> CGFloat {
+        Self.pageX(page.frame.minX, width: page.frame.width, in: frame.width)
+    }
+
+    func place(_ page: NSView, at x: CGFloat) {
+        page.setFrameOrigin(NSPoint(x: Self.pageX(x, width: page.frame.width, in: frame.width), y: page.frame.minY))
+    }
+
+    func slide(_ page: NSView, to x: CGFloat, duration: CFTimeInterval, animated: Bool = true, curve: CAMediaTimingFunctionName? = nil, timing: CAMediaTimingFunction? = nil, completion: ((Bool) -> Void)? = nil) {
+        Self.move(page, to: Self.pageX(x, width: page.frame.width, in: frame.width), duration: duration, animated: animated, curve: curve, timing: timing, completion: completion)
+    }
+
+    func underlay(in page: NSView) -> CALayer? {
+        guard let host = page.layer else { return nil }
+        let underlay = CALayer()
+        underlay.frame = NSRect(x: frame.minX, y: -page.frame.minY, width: frame.width, height: frame.height)
+        host.insertSublayer(underlay, at: 0)
+        return underlay
+    }
+
+    public func transition(isPush: Bool, incoming: LoomPage, outgoing: LoomPage, plan: LoomTransitionPlan, motion: LoomPageMotion, interactive: Bool, commit: () -> Void, updateHeaders: () -> Void, outgoingFinished: @escaping (Bool) -> Void, incomingFinished: @escaping (Bool) -> Void) {
+        if !interactive {
+            incoming.backdrop.layer?.opacity = isPush ? 0 : 1
+            outgoing.backdrop.layer?.opacity = 1
+        }
+        commit()
+
+        let incomingUnderlay = incoming.opaque ? nil : underlay(in: incoming.view)
+        let outgoingUnderlay = outgoing.opaque ? nil : underlay(in: outgoing.view)
+
+        let parkBeforeAttach = isPush && incoming.view.superview == nil
+        if parkBeforeAttach {
+            place(incoming.view, at: plan.incomingFrom)
+        }
+        let reveal = prepareTransition(to: incoming.view, from: outgoing.view, isPush: isPush, updateHeaders: updateHeaders)
+
+        CATransaction.begin()
+        defer {
+            reveal()
+            CATransaction.commit()
+        }
+        place(outgoing.view, at: plan.outgoingFrom)
+        if !parkBeforeAttach {
+            place(incoming.view, at: plan.incomingFrom)
+        }
+
+        if isPush {
+            Self.fade(incoming.backdrop, to: 1, duration: motion.duration / 3, animated: true, curve: nil, timing: motion.timing)
+        }
+        slide(outgoing.view, to: plan.outgoingTo, duration: motion.duration, timing: motion.timing, completion: { [weak outgoingUnderlay] finished in
+            outgoingUnderlay?.removeFromSuperlayer()
+            outgoingFinished(finished)
+        })
+        slide(incoming.view, to: plan.incomingTo, duration: motion.duration, timing: motion.timing, completion: { [weak incomingUnderlay] finished in
+            incomingUnderlay?.removeFromSuperlayer()
+            incomingFinished(finished)
+        })
+        if !isPush {
+            Self.fade(outgoing.backdrop, to: 0, duration: motion.duration / 3, animated: true, curve: nil, timing: motion.timing)
+        }
+    }
+}
+
+public final class LoomSwipeBack {
+    private final class Underlay {
+        weak var layer: CALayer?
+
+        init(_ layer: CALayer) {
+            self.layer = layer
+        }
+    }
+
+    private var underlays: [Underlay] = []
+
+    public init() {}
+
+    public func removeUnderlays() {
+        let views = underlays
+        underlays.removeAll()
+        for underlay in views {
+            underlay.layer?.removeFromSuperlayer()
+        }
+    }
+
+    public func begin(on stage: LoomNavigationStage, active: LoomPage, previous: LoomPage) {
+        stage.addSubview(previous.view, positioned: .below, relativeTo: active.view)
+        removeUnderlays()
+        if !previous.opaque, let underlay = stage.underlay(in: previous.view) {
+            underlays.append(Underlay(underlay))
+        }
+        if !active.opaque, let underlay = stage.underlay(in: active.view) {
+            underlays.append(Underlay(underlay))
+        }
+    }
+
+    public func update(on stage: LoomNavigationStage, delta: CGFloat, geometry: LoomStageGeometry, active: NSView, activeMetrics: LoomPageMetrics, previous: NSView, previousMetrics: LoomPageMetrics) -> CGFloat {
+        let plan = LoomSwipeBackPlan(geometry: geometry, active: activeMetrics, previous: previousMetrics, shift: LoomNavigationStage.sectionMotion?.shift)
+        let frame = plan.frame(at: delta)
+        stage.place(active, at: frame.activeX)
+        stage.place(previous, at: frame.previousX)
+        active.layer?.opacity = frame.activeOpacity
+        return frame.travelled
+    }
+
+    public func cancel(on stage: LoomNavigationStage, geometry: LoomStageGeometry, active: NSView, activeMetrics: LoomPageMetrics, previous: NSView, previousMetrics: LoomPageMetrics, duration: CFTimeInterval, curve: CAMediaTimingFunctionName?, animated: Bool, previousStillHidden: @escaping () -> Bool) {
+        let plan = LoomSwipeBackPlan(geometry: geometry, active: activeMetrics, previous: previousMetrics, shift: LoomNavigationStage.sectionMotion?.shift)
+        let motion = geometry.motion(base: duration)
+        stage.slide(active, to: plan.activeRestX, duration: motion.duration, animated: animated, curve: curve, timing: motion.timing)
+        LoomNavigationStage.fade(active, to: 1, duration: motion.duration / 2, animated: animated, curve: .easeOut, timing: motion.timing)
+        stage.slide(previous, to: plan.previousRestX, duration: motion.duration, animated: animated, curve: curve, timing: motion.timing, completion: { [weak self, weak previous] completed in
+            if completed {
+                self?.removeUnderlays()
+            }
+            if completed, plan.coversPrevious, previousStillHidden() {
+                previous?.removeFromSuperview()
+            }
+        })
+    }
+}
+
+extension CASpringAnimation {
+    static func navigation(keyPath: String, duration: TimeInterval) -> CASpringAnimation {
+        let plan = NavigationLayout.spring(duration: duration)
+        let spring = CASpringAnimation(keyPath: keyPath)
+        spring.mass = 3
+        spring.stiffness = plan.stiffness
+        spring.damping = plan.damping
+        spring.initialVelocity = 0
+        spring.duration = plan.duration
+        spring.speed = plan.speed
+        spring.timingFunction = CAMediaTimingFunction(name: .init(rawValue: plan.curve))
+        return spring
     }
 }

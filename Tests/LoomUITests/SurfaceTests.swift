@@ -52,6 +52,18 @@ final class SurfaceTests: XCTestCase {
         _ = window
     }
 
+    func testWallpaperTransitionIsLimitedToTheTrustDuration() throws {
+        let (view, window) = try render("""
+        state phase = 0
+        ZStack { Rect().frame(width: 100, height: 100).gradient(colors: ["#7FA381", "#FFF5C5", "#336F55", "#FBE37D"], type: "wallpaper", phase: phase, duration: 60).id("paper") }
+        """, trust: .untrusted)
+        view.runtime.set("phase", .int(1))
+        view.updateNow()
+        let wallpaper = try XCTUnwrap(try layer(view, "paper").paintHost.sublayers?.compactMap { $0 as? LoomWallpaperLayer }.first)
+        XCTAssertEqual(try XCTUnwrap(wallpaper.animation(forKey: "contents")).duration, LoomLimits.of(.untrusted).duration)
+        _ = window
+    }
+
     func testStationaryDustMatchesTheMediaBoundsAndFreezesWithTheWindow() throws {
         let (view, window) = try render("""
         state stationary = true
@@ -132,6 +144,24 @@ final class SurfaceTests: XCTestCase {
         view.runtime.set("on", .bool(true))
         view.updateNow()
         XCTAssertEqual(emitter.particleBirthRate, 20)
+        _ = window
+    }
+
+    func testSpriteKitParticlesFollowTheForegroundColour() throws {
+        let (view, window) = try render("""
+        state blue = false
+        ZStack { Particles(engine: "spritekit", birthRate: 20).color(blue ? "#0000ff" : "#ff0000").frame(width: 80, height: 80) }
+        """)
+        func color() throws -> NSColor {
+            let sprite = try XCTUnwrap(view.spriteViews.values.first)
+            let emitter = try XCTUnwrap(sprite.scene?.children.compactMap { $0 as? SKEmitterNode }.first)
+            return try XCTUnwrap(emitter.particleColor.usingColorSpace(.sRGB))
+        }
+        XCTAssertGreaterThan(try color().redComponent, 0.9)
+        view.runtime.set("blue", .bool(true))
+        view.updateNow()
+        XCTAssertGreaterThan(try color().blueComponent, 0.9)
+        XCTAssertLessThan(try color().redComponent, 0.1)
         _ = window
     }
 

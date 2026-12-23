@@ -74,8 +74,9 @@ fn measure(items: &[Record], range: Range<usize>, m: Transform) -> Rect {
             70 => {
                 let [dx, dy, blur] = floats(p, 0);
                 let content = measure(items, children, m);
-                let offset = point(Px(dx * m.sx), Px(dy * m.sy));
-                let shadow = (content + offset).dilate(Px(3. * blur * m.sx.max(m.sy)));
+                let offset = point(Px(m.sx * dx + m.kx * dy), Px(m.ky * dx + m.sy * dy));
+                let stretch = (m.sx.abs() + m.kx.abs()).max(m.ky.abs() + m.sy.abs());
+                let shadow = (content + offset).dilate(Px(3. * blur * stretch));
                 content.join(&shadow)
             }
             11 => measure(items, children, m.pre_concat(transform(p))),
@@ -100,12 +101,57 @@ fn measure(items: &[Record], range: Range<usize>, m: Transform) -> Rect {
     total
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turned_group_measures_its_shadow_where_it_is_cast() {
+        let shadow: Vec<u8> = [100f32.to_bits(), 0, 2f32.to_bits(), 0xff, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut quad = vec![0; 64];
+        for (i, v) in [0f32, 0., 10., 10.].iter().enumerate() {
+            quad[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut items = [Record::leaf(70, &shadow), Record::leaf(3, &quad), Record::leaf(71, &[])];
+        (items[0].end, items[1].end, items[2].end) = (2, 1, 2);
+        let quarter = measure(&items, 0..3, Transform::from_row(0., 1., -1., 0., 0., 0.));
+        assert!(quarter.bottom().0 >= 116., "{quarter:?}");
+        let half = measure(&items, 0..3, Transform::from_scale(-1., -1.));
+        assert!(half.left().0 <= -116., "{half:?}");
+    }
+
+    #[test]
+    fn panel_returns_stack_quad_for_opaque_matching_outline() {
+        let mut p = [0u8; 64];
+        for (i, v) in [2f32, 3., 40., 20., 6., 6., 6., 6.].iter().enumerate() {
+            p[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        p[32..36].copy_from_slice(&[255, 10, 20, 30]);
+        let mut items = [Record {
+            curve: CornerCurve::Continuous,
+            ..Record::leaf(3, &p)
+        }];
+        items[0].end = 0;
+        let (quad, curve) = panel(&items, 0..1).unwrap();
+        assert_eq!(curve, CornerCurve::Continuous);
+        assert_eq!(&quad[..32], &p[..32]);
+        assert_eq!(&quad[32..36], &[255, 255, 255, 255]);
+        assert_eq!(&quad[36..], &[0u8; 28][..]);
+
+        p[32] = 128;
+        let translucent = [Record::leaf(3, &p)];
+        assert!(panel(&translucent, 0..1).is_none());
+    }
+}
+
 fn apply(m: Transform, x: f32, y: f32) -> [f32; 2] {
     [m.sx * x + m.kx * y + m.tx, m.ky * x + m.sy * y + m.ty]
 }
 
 const MAX_SHADOW_PIXELS: f32 = 8_388_608.;
 const MAX_SHADOW_SIDE: f32 = 8192.;
+/// Shadows with a smaller sigma are blurred at full size, pixel by pixel.
+const UNREDUCED_SIGMA: f32 = 8.;
 
 pub(in crate::v2) fn shadow_sigma(radius: f32) -> f32 {
     if radius > 3. { radius - 0.4 } else { radius }
@@ -130,7 +176,7 @@ fn outline<'a>(item: &Record<'a>) -> Option<&'a [u8]> {
     }
 }
 
-fn panel(items: &[Record], range: Range<usize>) -> Option<(Vec<u8>, CornerCurve)> {
+fn panel(items: &[Record], range: Range<usize>) -> Option<([u8; 64], CornerCurve)> {
     let first = &items[range.start];
     let shape = outline(first)?;
     let base = if first.op == 7 {
@@ -154,7 +200,7 @@ fn panel(items: &[Record], range: Range<usize>) -> Option<(Vec<u8>, CornerCurve)
         }
         i = items[i].end + 1;
     }
-    let mut quad = vec![0; 64];
+    let mut quad = [0u8; 64];
     quad[..32].copy_from_slice(shape);
     quad[32..36].fill(255);
     Some((quad, first.curve))
@@ -174,19 +220,27 @@ impl Painter<'_, '_> {
             alpha: 1.,
             rounded: None,
         };
-        let mut scene = Scene::default();
-        self.immediate += 1;
-        let drawn = self.draw(&mut scene, state, range);
-        self.immediate -= 1;
-        drawn?;
-        scene.finish();
-        self.cache.rasters += 1;
-        let texture = match self.cache.take((w, h)) {
-            Some(texture) => texture,
-            None => self.renderer.new_scene_texture(size)?,
-        };
-        self.renderer.encode_offscreen(&scene, &texture)?;
-        Ok(texture)
+        let mut scene = self.cache.spare_scenes.pop().unwrap_or_default();
+        scene.clear();
+        let result = (|| {
+            self.immediate += 1;
+            let drawn = self.draw(&mut scene, state, range);
+            self.immediate -= 1;
+            drawn?;
+            scene.finish();
+            self.cache.rasters += 1;
+            let texture = match self.cache.take((w, h)) {
+                Some(texture) => texture,
+                None => self.renderer.new_scene_texture(size)?,
+            };
+            self.renderer.encode_offscreen(&scene, &texture)?;
+            Ok(texture)
+        })();
+        scene.clear();
+        if self.cache.spare_scenes.len() < cache::SPARE_SCENE_LIMIT {
+            self.cache.spare_scenes.push(scene);
+        }
+        result
     }
 
     fn isolate(&mut self, scene: &mut Scene, state: State, i: usize) -> Result<()> {
@@ -220,10 +274,16 @@ impl Painter<'_, '_> {
         // The texture depends on the children, scale, subpixel offset and
         // source rectangle. Projection, opacity and clip corners are applied
         // when compositing, so rotating or fading a group reuses its texture.
-        let key = if item.op == 11 {
-            cache::source_key(&self.items[children.clone()], m.sx, source)
+        if item.op == 11 {
+            cache::write_source_key(
+                &mut self.cache.lookup_key,
+                &self.items[children.clone()],
+                m.sx,
+                source,
+            );
         } else {
-            cache::key(
+            cache::write_key(
+                &mut self.cache.lookup_key,
                 &self.items[i..=item.end],
                 &[
                     m.sx,
@@ -233,8 +293,8 @@ impl Painter<'_, '_> {
                     source.size.width.0,
                     source.size.height.0,
                 ],
-            )
-        };
+            );
+        }
         let (sw, sh) = size;
         // Own textures carry a transparent border like scratch slots, so the
         // filtered edges of a rotated group match whichever one it uses.
@@ -256,13 +316,13 @@ impl Painter<'_, '_> {
         ];
         let cached = self
             .cache
-            .layer(&key, placement, self.level != 0 || self.immediate != 0)
+            .layer_for_lookup(placement, self.level != 0 || self.immediate != 0)
             .map(|layer| (layer.content.clone(), layer.mask.clone()));
         let masked = item.op == 66;
         let wide = if masked { 2 * sw + 2 * GUTTER } else { sw };
         let slot = match cached {
             Some(_) => None,
-            None if self.immediate > 0 || self.cache.layer_stable(&key) => None,
+            None if self.immediate > 0 || self.cache.lookup_layer_stable() => None,
             // Children that change every frame share a scratch page.
             None => self.cache.slot(self.renderer, self.level, wide, sh)?,
         };
@@ -300,6 +360,7 @@ impl Painter<'_, '_> {
                 let texture = self.cache.pages[page].texture.clone();
                 (texture.clone(), masked.then_some(texture))
         } else {
+            let owned_key = (self.immediate == 0).then(|| self.cache.lookup_key.clone());
             let area = source.dilate(Px(g));
             let content = self.raster(children, area, m)?;
             let mask = if masked {
@@ -307,10 +368,7 @@ impl Painter<'_, '_> {
             } else {
                 None
             };
-            if self.immediate > 0 {
-                self.cache
-                    .store_transient_layer(padded, content.clone(), mask.clone());
-            } else {
+            if let Some(key) = owned_key {
                 self.cache.store_layer(
                     key,
                     padded,
@@ -318,6 +376,9 @@ impl Painter<'_, '_> {
                     mask.clone(),
                     self.cache.gradient_damage().len() > damage_start,
                 );
+            } else {
+                self.cache
+                    .store_transient_layer(padded, content.clone(), mask.clone());
             }
             (content, mask)
         };
@@ -373,6 +434,22 @@ impl Painter<'_, '_> {
         )
     }
 
+    /// The slices of the only path in a shadow, and its index.
+    fn slices(&self, i: usize, mut m: Transform, reach: f32) -> Option<(slice::Slices, usize)> {
+        let (mut index, mut end) = (i + 1, self.items[i].end);
+        while let Some(item) = self.items[..end].get(index)
+            && item.op == 11
+            && item.end + 1 == end
+        {
+            m = m.pre_concat(transform(item.p));
+            (index, end) = (index + 1, item.end);
+        }
+        if index + 1 != end {
+            return None;
+        }
+        Some((slice::slices(&self.items[index], m, reach)?, index))
+    }
+
     fn shadow(&mut self, scene: &mut Scene, state: State, i: usize) -> Result<()> {
         let item = &self.items[i];
         let [dx, dy, blur] = floats(item.p, 0);
@@ -391,34 +468,78 @@ impl Painter<'_, '_> {
         let offset = point(Px(m.tx + dx * scale), Px(m.ty + dy * scale));
         let visible = (state.clip - offset).map(|v| Px(v.0 / stretch));
         let mut source = cover(bounds);
-        if source.size.width.0 * source.size.height.0 > MAX_SHADOW_PIXELS
-            || source.size.width.0.max(source.size.height.0) > MAX_SHADOW_SIDE
-        {
+        let too_large = |area: Rect| {
+            area.size.width.0 * area.size.height.0 > MAX_SHADOW_PIXELS
+                || area.size.width.0.max(area.size.height.0) > MAX_SHADOW_SIDE
+        };
+        let sliced = (sigma < UNREDUCED_SIGMA)
+            .then(|| self.slices(i, local, reach))
+            .flatten()
+            .filter(|(slices, _)| !too_large(slices.shrink(source)));
+        if sliced.is_none() && too_large(source) {
             source = cover(source.intersect(&visible.dilate(Px(reach))));
         }
         let shape = source.dilate(Px(reach));
         if source.is_empty() || !shape.intersects(&visible) {
             return Ok(());
         }
-        let panel = panel(self.items, i + 1..item.end);
-        let panel = panel.as_ref().map(|(quad, curve)| {
+        let panel = if sliced.is_none() {
+            panel(self.items, i + 1..item.end)
+        } else {
+            None
+        };
+        let panel_record = panel.as_ref().map(|(quad, curve)| {
             [Record {
                 curve: *curve,
                 ..Record::leaf(3, quad)
             }]
         });
-        let (items, range) = match &panel {
-            Some(quad) => (&quad[..], 0..1),
-            None => (self.items, i + 1..item.end),
-        };
-        let key = cache::shadow_key(&items[range.clone()], drawn, sigma, source);
+        let mut raster = shape;
+        let mut repeated = [0.; 4];
+        match (&sliced, &panel_record) {
+            (Some((slices, _)), _) => {
+                raster = slices.shrink(shape);
+                repeated = slices.repeated(shape);
+                cache::write_slices_key(&mut self.cache.lookup_key, &slices.key, sigma, raster);
+            }
+            (None, Some(quad)) => {
+                cache::write_shadow_key(&mut self.cache.lookup_key, &quad[..], drawn, sigma, source);
+            }
+            (None, None) => {
+                cache::write_shadow_key(
+                    &mut self.cache.lookup_key,
+                    &self.items[i + 1..item.end],
+                    drawn,
+                    sigma,
+                    source,
+                );
+            }
+        }
         let dest = shape.map(|v| Px(v.0 * stretch)) + offset;
         let (l, t, r, b) = (dest.left().0, dest.top().0, dest.right().0, dest.bottom().0);
         let placement = [l, t, r - l, b - t];
         let damage_start = self.cache.gradient_damage().len();
-        let texture = match self.cache.layer(&key, placement, self.level != 0 || self.immediate != 0) {
+        let texture = match self
+            .cache
+            .layer_for_lookup(placement, self.level != 0 || self.immediate != 0)
+        {
             Some(layer) => layer.content.clone(),
             None => {
+                let key = self.cache.lookup_key.clone();
+                let commands: Rc<[u8]>;
+                let path;
+                let (items, range, matrix) = match (sliced, &panel_record) {
+                    (Some((slices, index)), _) => {
+                        commands = Rc::from(slices.path);
+                        path = [Record {
+                            path: Some(&commands),
+                            ..Record::leaf(6, self.items[index].p)
+                        }];
+                        (&path[..], 0..1, slices.matrix)
+                    }
+                    (None, Some(quad)) => (&quad[..], 0..1, local),
+                    (None, None) => (self.items, i + 1..item.end, local),
+                };
                 let sharp = Painter {
                     renderer: &mut *self.renderer,
                     cache: &mut *self.cache,
@@ -426,15 +547,16 @@ impl Painter<'_, '_> {
                     immediate: self.immediate,
                     level: self.level,
                 }
-                .raster(range, shape, local)?;
+                .raster(range, raster, matrix)?;
                 let texture = self.renderer.blur(&sharp, sigma)?;
                 self.cache.blurs += 1;
                 if !std::ptr::eq(&*texture, &*sharp) {
-                    self.cache.give(extent(shape), sharp);
+                    self.cache.give(extent(raster), sharp);
                 }
                 let size = (texture.width() as u32, texture.height() as u32);
                 let has_gradient = self.cache.gradient_damage().len() > damage_start;
-                self.cache.store_layer(key, size, texture.clone(), None, has_gradient);
+                self.cache
+                    .store_layer(key, size, texture.clone(), None, has_gradient);
                 texture
             }
         };
@@ -448,11 +570,16 @@ impl Painter<'_, '_> {
                 mask: None,
                 corners: [[l, t], [r, t], [r, b], [l, b]],
                 bounds: dest,
-                uv: [0., 0., 1., 1.],
+                uv: [
+                    0.,
+                    0.,
+                    shape.size.width.0 / raster.size.width.0,
+                    shape.size.height.0 / raster.size.height.0,
+                ],
                 mask_offset: [0., 0.],
                 opacity: state.alpha,
                 rounded: None,
-                style: gpu::Style::Shadow(color),
+                style: gpu::Style::Shadow(color, repeated),
             },
         )
     }

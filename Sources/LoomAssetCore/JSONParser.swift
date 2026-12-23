@@ -1,7 +1,4 @@
 import Foundation
-#if canImport(Darwin)
-import CoreFoundation
-#endif
 import LoomAssetWire
 
 public enum LoomAssetJSONParser {
@@ -76,12 +73,21 @@ public enum LoomAssetJSONParser {
         guard !quoted, objects.isEmpty else { throw Failure.malformed }
     }
 
+    #if canImport(Darwin)
+    private static let trueNumber = true as NSNumber
+    private static let falseNumber = false as NSNumber
+    #endif
+
     private static func isBoolean(_ number: NSNumber) -> Bool {
         #if canImport(Darwin)
-        return CFGetTypeID(number) == CFBooleanGetTypeID()
+        return number === trueNumber || number === falseNumber
         #else
         return String(cString: number.objCType) == "c"
         #endif
+    }
+
+    private static func double(_ number: NSNumber) -> Double {
+        (number as? NSDecimalNumber).flatMap { Double($0.stringValue) } ?? number.doubleValue
     }
 
     private static func integer(_ number: NSNumber) -> Int? {
@@ -89,7 +95,8 @@ public enum LoomAssetJSONParser {
         return Int(number.stringValue)
         #else
         let firstExponentForm = 1e16
-        return Int(number.stringValue) ?? (abs(number.doubleValue) < firstExponentForm ? Int(exactly: number.doubleValue) : nil)
+        let value = double(number)
+        return Int(number.stringValue) ?? (abs(value) < firstExponentForm ? Int(exactly: value) : nil)
         #endif
     }
 
@@ -105,7 +112,7 @@ public enum LoomAssetJSONParser {
         case let number as NSNumber:
             if isBoolean(number) { return .bool(number.boolValue) }
             if let integer = integer(number) { return .int(integer) }
-            let value = number.doubleValue
+            let value = double(number)
             guard value.isFinite else { throw Failure.malformed }
             return .double(value)
         case let objects as [Any]:

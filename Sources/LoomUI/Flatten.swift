@@ -1,5 +1,7 @@
-import AppKit
+import Foundation
 import LoomCore
+import LoomCoreAnimationCA
+import LoomGeometry
 
 enum DrawOp {
     case fill(CGRect, CGColor, CGFloat, ellipse: Bool)
@@ -34,34 +36,20 @@ enum DrawOp {
 struct FlatPlan {
     var ops: [DrawOp] = []
     var overlays: [[DrawOp]] = []
-    private var lifted: [CGRect] = []
-    private var raised: [(CGRect, Int)] = []
-
-    static func overlaps(_ a: CGRect, _ b: CGRect) -> Bool {
-        let i = a.intersection(b)
-        return !i.isNull && i.width > 0 && i.height > 0
-    }
+    private var levels = FlatLevels()
 
     mutating func lift(_ r: CGRect) {
-        lifted.append(r)
+        levels.lift(r)
     }
 
     mutating func append(_ op: DrawOp) {
-        if lifted.isEmpty {
-            ops.append(op)
-            return
-        }
-        let r = op.rect
-        var level = 0
-        for (i, l) in lifted.enumerated() where i + 1 > level && FlatPlan.overlaps(l, r) { level = i + 1 }
-        for (q, l) in raised where l > level && FlatPlan.overlaps(q, r) { level = l }
+        let level = levels.level(of: op.rect)
         if level == 0 {
             ops.append(op)
             return
         }
         while overlays.count < level { overlays.append([]) }
         overlays[level - 1].append(op)
-        raised.append((r, level))
     }
 }
 
@@ -103,12 +91,11 @@ final class FlatLayer: LoomLayer {
 
     override func render(in context: CGContext) {
         guard let scene, let picture = scene.picture else { return super.render(in: context) }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        LoomLayerTransaction.begin(animated: false)
         super.contents = picture
         super.render(in: context)
         super.contents = nil
-        CATransaction.commit()
+        LoomLayerTransaction.commit()
     }
     #else
     var isPainted: Bool { paintedContents != nil }
@@ -172,12 +159,12 @@ final class FlatLayer: LoomLayer {
         for o in removed { o?.removeFromSuperlayer() }
     }
 
-    func orderOverlays(above lifted: [CALayer?]) {
+    func orderOverlays(above lifted: [LoomHostLayer?]) {
         guard !overlays.isEmpty else { return }
-        var chain: [CALayer] = []
-        for (i, l) in lifted.enumerated() {
-            if let l, l.superlayer === self { chain.append(l) }
-            if i < overlays.count, let o = overlays[i] { chain.append(o) }
+        let chain = lifted.enumerated().flatMap { index, layer in
+            let mounted = layer?.appKitLayer.flatMap { $0.superlayer === self ? $0 : nil }
+            let overlay = index < overlays.count ? overlays[index] : nil
+            return [mounted, overlay].compactMap { $0 }
         }
         guard chain.count > 1, let subs = sublayers else { return }
         var last = subs.firstIndex(of: chain[0]) ?? 0
@@ -193,7 +180,7 @@ final class FlatLayer: LoomLayer {
     }
 }
 
-enum Flattener {
+extension Flattener {
     private enum Scope {
         case row
         case drawnRoot
@@ -204,49 +191,22 @@ enum Flattener {
         hasFlatStyles(e, scope: .row)
     }
 
-    private static func hasFlatKinds(_ e: Element) -> Bool {
-        switch e.kind {
-        case .forEach where e.style.onMove != nil: return false
-        case .storyRing, .glassWave: return false
-        case .toggle, .slider, .stepSlider, .segments, .media, .textField, .spinner, .scroll, .hscroll, .list, .hlist, .progress, .radialProgress, .infiniteProgress, .voiceBlob, .pieChart, .searchField, .tokenField, .fireTimer, .timePicker, .waveform, .colorPicker, .codeField, .keyEntry, .chart, .chartPreview, .chartLegend: return false
-        default: break
-        }
-        for c in e.children where !hasFlatKinds(c) { return false }
-        return true
-    }
-
     static func isDrawnTextBox(_ e: Element) -> Bool {
         let s = e.style
-        guard !e.children.isEmpty, s.background != nil, case .record = s.corners, e.kind != .text, e.kind != .circle, e.kind != .image, e.kind != .svg, !e.kind.isTransparent else { return false }
-        guard s.opacity == 1, s.borderWidth == 0, s.borderSides == .null, s.pathData.isEmpty, let radii = LoomCornerRadii(s.corners, fallback: s.cornerRadius), radii.drawn, radii.uniform != nil else { return false }
-        return onlyText(e) && hasFlatStyles(e, scope: .drawnRoot)
-    }
-
-    private static func onlyText(_ e: Element) -> Bool {
-        for c in e.children {
-            if c.style.opacity != 1 { return false }
-            if c.kind == .text { continue }
-            guard c.kind.isTransparent, onlyText(c) else { return false }
-        }
-        return true
+        guard isTextBox(e), s.pressColor == nil, !e.defaultHoverFeedback, let radii = LoomCornerRadii(s.corners, fallback: s.cornerRadius), radii.drawn, radii.uniform != nil else { return false }
+        return hasFlatStyles(e, scope: .drawnRoot)
     }
 
     private static func hasFlatStyles(_ e: Element, scope: Scope) -> Bool {
         let s = e.style
-        if s.needsLayer {
-            if scope == .drawnRoot ? s.hasNonShapeEffects : s.hasEffects { return false }
-            if s.animation > 0 || s.glassGroup >= 0 || (!s.transition.isEmpty && s.transition != "none") || s.shadow > 0 || s.pressScale != 1 || s.hoverColor != nil || s.ripple != nil { return false }
-            if s.scale != 1 || s.scaleX != 1 || s.scaleY != 1 || s.colorCurve != nil || !s.contentTransition.isEmpty || s.rotation != 0 || s.offsetX != 0 || s.offsetY != 0 || s.zIndex != 0 || s.keyframes != nil || s.flightTargetId != nil { return false }
-        }
+        if needsOwnLayer(s, isDrawnShape: scope == .drawnRoot) { return false }
         if s.flipsForRightToLeft { return false }
         if e.kind == .text && (!s.secretText.isEmpty || s.selectable || TextSystem.hasSpoilers(s) || TextSystem.hasEmoji(s) || !s.counter.isEmpty || s.roll != .null || (e.textLayout as? TextBox).map({ $0.rastersOnMain || !$0.spoilers.isEmpty || !$0.emojis.isEmpty }) == true) { return false }
         if s.hasStateContent || s.crossfade > 0 || s.hardEdges || s.aboveNatives || s.belowNatives { return false }
-        if e.kind == .image && (!s.checkmark.isEmpty || LoomImageNames.isWatched(s.image)) { return false }
+        if e.kind == .image && (!s.checkmark.isEmpty || LoomImageNames.isWatched(LoomSymbolStyle.fallback(e, name: s.image) ?? s.image) || Renderer.viewportRect(s.contentMode) != nil) { return false }
         if scope != .child && !hasFlatKinds(e) { return false }
         for c in e.children {
-            if !c.children.isEmpty && (c.style.opacity != 1 || c.style.clip) { return false }
-            if c.kind == .image && c.style.opacity != 1 && (c.style.background != nil || c.style.borderWidth > 0) { return false }
-            if !hasFlatStyles(c, scope: .child) { return false }
+            if blendsAsGroup(c) || !hasFlatStyles(c, scope: .child) { return false }
         }
         return true
     }
@@ -286,12 +246,12 @@ enum Flattener {
         func color(_ c: CGColor) -> CGColor { alpha < 1 ? c.copy(alpha: c.alpha * alpha) ?? c : c }
         switch e.kind {
         case .circle:
-            if let c = theme.colorOrNil(s.background ?? s.foreground) { out.append(.fill(r, color(c), 0, ellipse: true)) }
+            if let c = theme.colorOrNil(s.background ?? s.foreground) { out.append(.fill(r, color(c), min(r.width, r.height) / 2, ellipse: r.width == r.height)) }
         case .rect:
             if let c = theme.colorOrNil(s.background ?? s.foreground) { out.append(.fill(r, color(c), s.cornerRadius, ellipse: false)) }
         case .divider:
             let slot = r.inset(by: s.padding)
-            let ink = grid.divider(slot, slot: slot.size, vertical: e.layoutParentKind == .hstack)
+            let ink = grid.divider(slot, slot: slot.size, vertical: e.isInRow)
             out.append(.fill(ink, color(theme.color(s.foreground ?? s.background, default: "separator")), 0, ellipse: false))
         default:
             if let c = theme.colorOrNil(s.background) {
@@ -418,6 +378,7 @@ struct FlatImageKey: Hashable {
     private var radii: [LoomCornerRadii] = []
     private var images: [CGImage] = []
     private var modes: [String] = []
+    private var palettes: [Int] = []
     private var space: CGColorSpace
 
     init?(_ ops: [DrawOp], size: CGSize, scale: CGFloat, space: CGColorSpace) {
@@ -434,6 +395,7 @@ struct FlatImageKey: Hashable {
                 numbers += [1, r.minX, r.minY, r.width, r.height, box.width, inset.top, inset.leading, inset.bottom, inset.trailing, CGFloat(align.rawValue)]
                 colors.append(c)
                 texts.append(box.key)
+                if box.themed { palettes.append(box.paletteIdentity) }
             case let .image(r, img, mode, imgScale, alpha, radius):
                 numbers += [2, r.minX, r.minY, r.width, r.height, imgScale, alpha, radius]
                 images.append(img)
@@ -459,14 +421,9 @@ final class FlatRasterizer {
     static let shared = FlatRasterizer()
     private let queue = DispatchQueue(label: "loom.flat", qos: .userInitiated, attributes: .concurrent)
     typealias Job = (FlatLayer, Int, [DrawOp], CGSize, CGFloat, CGColorSpace)
-    private var batch: [Job] = []
-    private var syncDepth = 0
-    private var hasDrawnText = false
-    private var syncJobs: [Job] = []
-    private var repaints: [Job] = []
-    static let syncRepaintLimit = 4
+    private var pictures = FlatPictureQueue<Job>()
 
-    func beginSync() { syncDepth += 1 }
+    func beginSync() { pictures.beginFrame() }
 
     func waitForPending() { queue.sync(flags: .barrier) {} }
 
@@ -475,23 +432,18 @@ final class FlatRasterizer {
     func endThemeSync() { endSync(useRasterWorkers: true) }
 
     @inline(__always) private func endSync(useRasterWorkers: Bool) {
-        syncDepth -= 1
-        guard syncDepth == 0, !syncJobs.isEmpty else { return }
-        var taken: [Job] = []
-        swap(&taken, &syncJobs)
-        if !hasDrawnText, let i = taken.firstIndex(where: { job in
+        let taken = pictures.endFrame { job in
             job.2.contains {
                 if case .text = $0 { return true }
                 return false
             }
-        }) {
-            hasDrawnText = true
-            let job = taken.remove(at: i)
+        }
+        guard let (first, jobs) = taken else { return }
+        if let job = first {
             let image = Flattener.draw(job.2, size: job.3, scale: job.4, space: job.5)
             if job.0.generation == job.1 { job.0.contents = image }
-            if taken.isEmpty { return }
+            if jobs.isEmpty { return }
         }
-        let jobs = taken
         let images: [CGImage?]
         if useRasterWorkers, jobs.count >= 8 {
             images = LoomParallel.mapOnWorkers(jobs.count, queue: queue) { i in
@@ -510,48 +462,18 @@ final class FlatRasterizer {
     func render(_ layer: FlatLayer, ops: [DrawOp], size: CGSize, scale: CGFloat, async: Bool, repaint: Bool = false) {
         layer.generation += 1
         let job: Job = (layer, layer.generation, ops, size, scale, layer.rasterSpace)
-        if repaint {
-            var jobs: [Job] = []
-            swap(&jobs, &repaints)
-            jobs.append(job)
-            swap(&jobs, &repaints)
-            return
-        }
-        if !async && syncDepth > 0 {
-            var jobs: [Job] = []
-            swap(&jobs, &syncJobs)
-            jobs.append(job)
-            swap(&jobs, &syncJobs)
-            return
-        }
-        if !async {
-            layer.contents = Flattener.draw(ops, size: size, scale: scale, space: layer.rasterSpace)
-            return
-        }
-        var jobs: [Job] = []
-        swap(&jobs, &batch)
-        jobs.append(job)
-        swap(&jobs, &batch)
+        if pictures.add(job, async: async, repaint: repaint) { return }
+        layer.contents = Flattener.draw(ops, size: size, scale: scale, space: layer.rasterSpace)
     }
 
     func flush() {
+        let repaints = pictures.takeRepaints()
         if !repaints.isEmpty {
-            var jobs: [Job] = []
-            swap(&jobs, &repaints)
-            if jobs.count <= FlatRasterizer.syncRepaintLimit {
-                let images = LoomParallel.map(jobs.count) { i in Flattener.draw(jobs[i].2, size: jobs[i].3, scale: jobs[i].4, space: jobs[i].5) }
-                for (job, image) in zip(jobs, images) where job.0.generation == job.1 { job.0.contents = image }
-            } else {
-                var pending: [Job] = []
-                swap(&pending, &batch)
-                pending += jobs
-                swap(&pending, &batch)
-            }
+            let images = LoomParallel.map(repaints.count) { i in Flattener.draw(repaints[i].2, size: repaints[i].3, scale: repaints[i].4, space: repaints[i].5) }
+            for (job, image) in zip(repaints, images) where job.0.generation == job.1 { job.0.contents = image }
         }
-        guard !batch.isEmpty else { return }
-        var taken: [Job] = []
-        swap(&taken, &batch)
-        let jobs = taken
+        let jobs = pictures.takeBatch()
+        guard !jobs.isEmpty else { return }
         queue.async {
             let images = LoomParallel.map(jobs.count) { i in
                 return Flattener.draw(jobs[i].2, size: jobs[i].3, scale: jobs[i].4, space: jobs[i].5)
@@ -559,50 +481,11 @@ final class FlatRasterizer {
             DispatchQueue.main.async {
                 LoomFrameCommit.deliver(refreshingShaders: true) {
                     for (job, image) in zip(jobs, images) where job.0.generation == job.1 {
-                        LoomRetiredContents.retire(job.0)
+                        LoomRetiredContents.retire(job.0.contents)
                         job.0.contents = image
                     }
                 }
             }
         }
-    }
-}
-
-enum LoomParallel {
-    private final class Slot<T> {
-        var value: T?
-    }
-
-    static func mapOnWorkers<T>(_ count: Int, queue: DispatchQueue, _ body: @escaping (Int) -> T?) -> [T?] {
-        guard count > 1 else { return count == 1 ? [body(0)] : [] }
-        let slots = (0..<count).map { _ in Slot<T>() }
-        let group = DispatchGroup()
-        queue.async(group: group) {
-            DispatchQueue.concurrentPerform(iterations: count - 1) { index in
-                let i = index + 1
-                slots[i].value = body(i)
-            }
-        }
-        slots[0].value = body(0)
-        group.wait()
-        return slots.map { $0.value }
-    }
-
-    static func mapOffMain<T>(_ count: Int, queue: DispatchQueue, _ body: @escaping (Int) -> T?) -> [T?] {
-        guard count > 0 else { return [] }
-        let slots = (0..<count).map { _ in Slot<T>() }
-        let group = DispatchGroup()
-        queue.async(group: group, qos: .userInteractive, flags: .enforceQoS) {
-            DispatchQueue.concurrentPerform(iterations: count) { i in slots[i].value = body(i) }
-        }
-        group.wait()
-        return slots.map { $0.value }
-    }
-
-    static func map<T>(_ count: Int, _ body: (Int) -> T?) -> [T?] {
-        if count == 1 { return [body(0)] }
-        let slots = (0..<count).map { _ in Slot<T>() }
-        DispatchQueue.concurrentPerform(iterations: count) { i in slots[i].value = body(i) }
-        return slots.map { $0.value }
     }
 }

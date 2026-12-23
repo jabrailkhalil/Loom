@@ -304,6 +304,29 @@ final class SwipeActionsTests: XCTestCase {
         XCTAssertNil(container?.superlayer)
     }
 
+    func testAnOpenButtonOfABusyRowDoesNothing() throws {
+        let action = "{ emit(\"reveal\", item.id, action) }"
+        let source = "state pending = false\n" + Self.source.replacingOccurrences(of: action, with: action + ".busy(pending)")
+        let (view, window, box) = try make(source: source)
+        defer { window.close() }
+        XCTAssertTrue(view.beginReveal(at: CGPoint(x: 200, y: 30), direction: -1))
+        view.updateReveal(translation: -150, velocity: 0)
+        view.endReveal(translation: -150, velocity: 0)
+        let s = try XCTUnwrap(view.revealSession)
+        Self.waitForSimulation()
+        s.catchUp(to: CACurrentMediaTime() + 5)
+        view.settleReveal(s, s.time)
+        view.runtime.set("pending", .bool(true))
+        view.updateNow()
+        XCTAssertTrue(view.revealSession === s)
+        let pin = s.buttons[0]
+        XCTAssertGreaterThan(pin.slot.opacity, 0.1)
+        let p = view.content.convert(CGPoint(x: pin.slot.frame.midX, y: pin.slot.frame.midY), from: s.container)
+        XCTAssertTrue(view.revealMouseDown(p))
+        XCTAssertTrue(view.revealMouseUp(p))
+        XCTAssertTrue(box.events.isEmpty)
+    }
+
     func testSwipeSessionIsFreedWithTheView() throws {
         weak var weakView: LoomView?
         weak var weakSession: LoomSwipeSession?
@@ -400,4 +423,33 @@ final class SwipeActionsTests: XCTestCase {
         XCTAssertTrue(view.closingReveals.isEmpty, "a closed row is removed")
         XCTAssertNil(second.container.superlayer)
     }
+
+    func testASwipeSurfaceIgnoresSizesThatAreNotFinite() throws {
+        let (view, window, _) = try make(source: """
+        state items = []
+        state size = 5
+        ScrollView {
+            List(spacing: 0) {
+                for item in items key item.id {
+                    Rect().frame(height: 62).fillWidth()
+                        .reveal(trailing: [["id": "pin"]], surface: "#e5e5ea", surfaceRadius: size, surfaceInset: size, trailingInset: size) { }
+                }
+            }
+        }
+        on grow() {
+            let huge = pow(10, 300) * pow(10, 300)
+            size = huge - huge
+        }
+        """)
+        defer { window.close() }
+        view.handle("grow")
+        view.updateNow()
+        XCTAssertTrue(view.beginReveal(at: CGPoint(x: 200, y: 30), direction: -1))
+        let session = try XCTUnwrap(view.revealSession)
+        XCTAssertEqual(session.surface?.cornerRadius, 14)
+        XCTAssertEqual(session.surfaceInset, 3)
+        view.updateReveal(translation: -80, velocity: 0)
+        XCTAssertEqual(session.surface?.bounds.size, CGSize(width: 394, height: 56))
+    }
+
 }

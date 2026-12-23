@@ -1,11 +1,11 @@
 #if (DEBUG || LOOM_BENCH) && os(macOS)
-import AppKit
+import Foundation
 import LoomCore
 
 final class GPUIFlatScene: GPUIDrawing {
     indirect enum Part {
         case quad(GPUIQuad)
-        case image(CGImage, CGRect, source: CGRect, radius: Float, opacity: Float)
+        case image(LoomPixelImage, CGRect, source: CGRect, radius: Float, opacity: Float)
         case text(GPUIText, CGRect)
         case group(Float, [Part])
 
@@ -27,10 +27,10 @@ final class GPUIFlatScene: GPUIDrawing {
     let needsClip: Bool
     private let ops: [DrawOp]
     private let scale: CGFloat
-    private let space: CGColorSpace
-    private(set) lazy var picture: CGImage? = Flattener.draw(ops, size: size, scale: scale, space: space)
+    private let space: LoomColorSpace
+    private(set) lazy var picture: LoomPixelImage? = Flattener.draw(ops, size: size, scale: scale, space: space)
 
-    init(_ ops: [DrawOp], size: CGSize, scale: CGFloat, space: CGColorSpace) {
+    init(_ ops: [DrawOp], size: CGSize, scale: CGFloat, space: LoomColorSpace) {
         self.ops = ops
         self.size = size
         self.scale = scale
@@ -41,14 +41,14 @@ final class GPUIFlatScene: GPUIDrawing {
         Self.made += 1
     }
 
-    func natural(_ shown: CALayer) -> CGSize { size }
+    func natural(contentsScale: CGFloat) -> CGSize { size }
 
-    private static func parts(_ ops: [DrawOp], scale: CGFloat, space: CGColorSpace) -> [Part] {
+    private static func parts(_ ops: [DrawOp], scale: CGFloat, space: LoomColorSpace) -> [Part] {
         var parts: [Part] = []
         parts.reserveCapacity(ops.count)
         for op in ops {
             if case let .translucent(_, opacity, inner) = op {
-                if opacity > 0 { parts.append(.group(Float(opacity), Self.parts(inner, scale: scale, space: space))) }
+                if LoomGPUIFlatScenePlan.shouldIncludeGroup(opacity: Double(opacity)) { parts.append(.group(Float(opacity), Self.parts(inner, scale: scale, space: space))) }
             } else if let part = native(op, scale: scale) ?? drawn(op, scale: scale, space: space) {
                 parts.append(part)
             }
@@ -59,9 +59,9 @@ final class GPUIFlatScene: GPUIDrawing {
     private static func native(_ op: DrawOp, scale: CGFloat) -> Part? {
         switch op {
         case let .fill(rect, color, radius, ellipse):
-            guard !ellipse || rect.width == rect.height else { return nil }
-            let limit = min(rect.width, rect.height) / 2
-            return .quad(GPUIQuad(rect: rect, radii: GPUIRadii(all: Float(ellipse ? limit : max(0, min(radius, limit)))), fill: GPUIColor.packed(color)))
+            guard LoomGPUIFlatScenePlan.canDrawFill(ellipse: ellipse, width: rect.width, height: rect.height) else { return nil }
+            let clamped = LoomGPUIFlatScenePlan.clampedRadius(requested: radius, width: rect.width, height: rect.height, ellipse: ellipse)
+            return .quad(GPUIQuad(rect: rect, radii: GPUIRadii(all: clamped), fill: GPUIColor.packed(color)))
         case let .drawnFill(rect, color, corners):
             guard !corners.masked else { return nil }
             let limit = min(rect.width, rect.height) / 2
@@ -69,8 +69,8 @@ final class GPUIFlatScene: GPUIDrawing {
             let radii = GPUIRadii(topLeft: radius(corners.topLeading), topRight: radius(corners.topTrailing), bottomRight: radius(corners.bottomTrailing), bottomLeft: radius(corners.bottomLeading))
             return .quad(GPUIQuad(rect: rect, radii: radii, fill: GPUIColor.packed(color)))
         case let .stroke(rect, color, width, radius):
-            let inner = min(radius, min(rect.width, rect.height) / 2 - width / 2)
-            return .quad(GPUIQuad(rect: rect, radii: GPUIRadii(all: Float(inner > 0 ? inner + width / 2 : 0)), borderWidth: Float(width), border: GPUIColor.packed(color)))
+            let clamped = LoomGPUIFlatScenePlan.strokeRadius(requested: radius, width: rect.width, height: rect.height, strokeWidth: width)
+            return .quad(GPUIQuad(rect: rect, radii: GPUIRadii(all: clamped), borderWidth: Float(width), border: GPUIColor.packed(color)))
         case let .text(rect, box, color, inset, align):
             return GPUIText.make(box, color: color, in: rect, inset: inset, align: align, scale: scale).map { .text($0.text, $0.rect) }
         case let .image(rect, image, mode, density, opacity, radius):
@@ -84,30 +84,28 @@ final class GPUIFlatScene: GPUIDrawing {
     }
 
     private static func isWhole(_ rect: CGRect, scale: CGFloat) -> Bool {
-        [rect.minX, rect.minY, rect.width, rect.height].allSatisfy { abs(($0 * scale).rounded() - $0 * scale) < 0.001 }
+        LoomGPUIFlatScenePlan.isWhole(minX: rect.minX, minY: rect.minY, width: rect.width, height: rect.height, scale: scale)
     }
 
-    private static func image(_ image: CGImage, in rect: CGRect, mode: String, density: CGFloat, opacity: CGFloat, radius: CGFloat) -> Part? {
-        guard LoomImageTransform.slice(mode) == nil, LoomImageTransform.nine(mode) == nil, image.width > 0, image.height > 0 else { return nil }
-        let natural = CGSize(width: CGFloat(image.width) / density, height: CGFloat(image.height) / density)
-        let bounds = CGRect(origin: .zero, size: rect.size)
-        let full = LoomImageTransform.drawRect(natural, in: bounds, mode: mode.isEmpty ? "fit" : mode)
-        let shown = radius > 0 || ImageLayer.clips(mode) ? full.intersection(bounds) : full
-        guard full.width > 0, full.height > 0, !shown.isNull, radius == 0 || shown == bounds else { return nil }
-        let source = CGRect(x: (shown.minX - full.minX) / full.width, y: (full.maxY - shown.maxY) / full.height, width: shown.width / full.width, height: shown.height / full.height)
-        let target = CGRect(x: rect.minX + shown.minX, y: rect.minY + bounds.maxY - shown.maxY, width: shown.width, height: shown.height)
-        return .image(image, target, source: source, radius: Float(radius), opacity: Float(opacity))
+    private static func image(_ image: LoomPixelImage, in rect: CGRect, mode: String, density: CGFloat, opacity: CGFloat, radius: CGFloat) -> Part? {
+        let pixels = image.pixelSize
+        guard pixels.width > 0, pixels.height > 0 else { return nil }
+        let natural = CGSize(width: pixels.width / density, height: pixels.height / density)
+        guard let placement = LoomImageTransform.placement(natural, in: rect, mode: mode, radius: radius) else { return nil }
+        return .image(image, placement.target, source: placement.source, radius: Float(radius), opacity: Float(opacity))
     }
 
-    private static func drawn(_ op: DrawOp, scale: CGFloat, space: CGColorSpace) -> Part? {
+    private static func drawn(_ op: DrawOp, scale: CGFloat, space: LoomColorSpace) -> Part? {
         guard !op.rect.isEmpty else { return nil }
-        let left = (op.rect.minX * scale).rounded(.down) / scale, top = (op.rect.minY * scale).rounded(.down) / scale
-        let size = CGSize(width: (op.rect.maxX * scale).rounded(.up) / scale - left, height: (op.rect.maxY * scale).rounded(.up) / scale - top)
+        let aligned = LoomGPUIFlatScenePlan.alignedDrawBounds(minX: op.rect.minX, minY: op.rect.minY, maxX: op.rect.maxX, maxY: op.rect.maxY, scale: scale)
+        let left = aligned.left, top = aligned.top
+        let size = CGSize(width: aligned.width, height: aligned.height)
         let local = [op.offsetBy(dx: -left, dy: -top)]
         let image = FlatImageKey(local, size: size, scale: scale, space: space).map { $0.image(local, size: size, scale: scale) } ?? Flattener.draw(local, size: size, scale: scale, space: space)
         guard let image else { return nil }
         pictures += 1
-        let rect = CGRect(x: left, y: top, width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
+        let pixels = image.pixelSize
+        let rect = CGRect(x: left, y: top, width: pixels.width / scale, height: pixels.height / scale)
         return .image(image, rect, source: CGRect(x: 0, y: 0, width: 1, height: 1), radius: 0, opacity: 1)
     }
 }

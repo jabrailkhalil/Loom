@@ -1,36 +1,11 @@
 #if (DEBUG || LOOM_BENCH) && os(macOS)
-import AppKit
+import Foundation
+import LoomGeometry
 import LoomWireBytes
 
 struct GPUIResource: Hashable {
     var handle: UInt64
     var generation: UInt64 = 1
-}
-
-struct GPUIRadii: Equatable {
-    static let zero = GPUIRadii()
-    var topLeft: Float = 0
-    var topRight: Float = 0
-    var bottomRight: Float = 0
-    var bottomLeft: Float = 0
-    var continuous = false
-
-    init(topLeft: Float = 0, topRight: Float = 0, bottomRight: Float = 0, bottomLeft: Float = 0, continuous: Bool = false) {
-        self.topLeft = topLeft
-        self.topRight = topRight
-        self.bottomRight = bottomRight
-        self.bottomLeft = bottomLeft
-        self.continuous = continuous
-    }
-
-    init(all radius: Float) { self.init(topLeft: radius, topRight: radius, bottomRight: radius, bottomLeft: radius) }
-
-    func scaled(by ratio: Float) -> GPUIRadii {
-        GPUIRadii(topLeft: topLeft * ratio, topRight: topRight * ratio, bottomRight: bottomRight * ratio, bottomLeft: bottomLeft * ratio, continuous: continuous)
-    }
-
-    var curveBytes: Int { continuous ? 4 : 0 }
-    var isZero: Bool { topLeft == 0 && topRight == 0 && bottomRight == 0 && bottomLeft == 0 }
 }
 
 struct GPUIShadow: Equatable {
@@ -48,11 +23,6 @@ struct GPUIQuad: Equatable {
     var borderWidth: Float = 0
     var border: UInt32 = 0
     var shadow = GPUIShadow()
-}
-
-struct GPUIStop: Equatable {
-    var location: Float
-    var color: UInt32
 }
 
 struct GPUIGradient: Equatable {
@@ -107,6 +77,19 @@ struct GPUIPath: Equatable {
     var dashes: [Float] = []
 }
 
+struct GPUIRing: Equatable {
+    struct Arc: Equatable {
+        var start: Float
+        var length: Float
+    }
+    var rect: CGRect
+    var radius: Float
+    var width: Float
+    var top: UInt32
+    var bottom: UInt32
+    var arcs: [Arc]
+}
+
 struct GPUIGlassLook: Equatable {
     var blur: Float = 0
     var chroma: Float = 1
@@ -154,6 +137,7 @@ enum GPUIItem: Equatable {
     case gradient(GPUIGradient)
     case image(GPUIImage)
     case path(GPUIPath)
+    case ring(GPUIRing)
     case text(GPUITextRun)
     case pushClip(CGRect, GPUIRadii)
     case popClip
@@ -178,7 +162,7 @@ struct GPUIImageUpload {
     var width: Int
     var height: Int
     var bytesPerRow: Int
-    var bgra: Data
+    var bgra: NSData
 }
 
 protocol GPUIDisplaySink: AnyObject {
@@ -202,44 +186,33 @@ extension GPUIDisplaySink {
     func release(text: GPUIResource) {}
 }
 
-enum GPUIColor {
+extension GPUIColor {
     private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
     static func packed(_ color: CGColor) -> UInt32 {
-        guard color.pattern == nil, let channels = color.converted(to: sRGB, intent: .defaultIntent, options: nil)?.components, channels.count == 4 else { return 0 }
-        let packed = channels.reduce(UInt32(0)) { $0 << 8 | UInt32((max(0, min(1, $1.isFinite ? $1 : 0)) * 255).rounded()) }
-        return packed & 0xFF == 0 ? 0 : packed
+        guard color.pattern == nil, let channels = color.converted(to: sRGB, intent: .defaultIntent, options: nil)?.components else { return 0 }
+        return pack(channels)
     }
 
     static func unpacked(_ color: UInt32) -> CGColor {
-        func channel(_ shift: UInt32) -> CGFloat { CGFloat(color >> shift & 0xFF) / 255 }
-        return CGColor.loomSRGB(red: channel(24), green: channel(16), blue: channel(8), alpha: channel(0))
-    }
-
-    static func faded(_ color: UInt32, _ opacity: Float) -> UInt32 {
-        guard opacity < 1 else { return color }
-        let alpha = (Float(color & 0xFF) * max(0, opacity)).rounded()
-        return color & 0xFFFF_FF00 | UInt32(alpha)
+        let rgba = channels(color)
+        return CGColor.loomSRGB(red: rgba.r, green: rgba.g, blue: rgba.b, alpha: rgba.a)
     }
 }
 
 final class GPUIDisplayEncoder: GPUIDisplaySink {
     private var writer = GPUIDisplayListWriter()
-    private var pixels: [(wordOffset: Int, data: Data)] = []
+    private var pixels: [(wordOffset: Int, data: NSData)] = []
     private var sequence: UInt64 = 0
-    private var base: UInt64 = 0
-    private var count = 0
-    private var lastCount = 0
-    private var kept: Range<Int>?
-    private(set) var changes = false
+    private var records = GPUIFrameRecords()
+    private(set) var changes: Bool {
+        get { records.changes }
+        set { records.changes = newValue }
+    }
 
     func begin(sequence: UInt64, time: Double) {
-        if changes { base = self.sequence }
+        records.begin(after: self.sequence)
         self.sequence = sequence
-        lastCount = count
-        count = 0
-        kept = nil
-        changes = false
         pixels.removeAll()
         writer.begin(sequence: sequence, time: time)
     }
@@ -258,7 +231,7 @@ final class GPUIDisplayEncoder: GPUIDisplaySink {
     func register(glyph: GPUIGlyph) {
         changes = true
         writer.register(glyph: glyph)
-        pixels.append((writer.count, Data(glyph.pixels)))
+        pixels.append((writer.count, Data(glyph.pixels) as NSData))
     }
 
     func register(text: GPUIText, as resource: GPUIResource) {
@@ -267,21 +240,15 @@ final class GPUIDisplayEncoder: GPUIDisplaySink {
     }
 
     func keep(_ range: Range<Int>) {
-        guard !range.isEmpty else { return }
-        count += range.count
-        guard let last = kept, last.upperBound == range.lowerBound else {
-            kept = range
-            writer.keep(range, of: base)
-            return
+        switch records.keep(range) {
+        case let .starts(range, base)?: writer.keep(range, of: base)
+        case let .extends(count)?: writer.extendKeep(to: count)
+        case nil: break
         }
-        kept = last.lowerBound ..< range.upperBound
-        writer.extendKeep(to: last.count + range.count)
     }
 
     func draw(_ item: GPUIItem) {
-        count += 1
-        kept = nil
-        changes = true
+        records.draw()
         writer.draw(item)
     }
 
@@ -306,28 +273,14 @@ final class GPUIDisplayEncoder: GPUIDisplaySink {
     }
 
     func end() {
-        if (kept?.count ?? 0) != count || count != lastCount { changes = true }
+        records.end()
         writer.end()
     }
 
-    static func reusableCapacity(_ count: Int) -> Int {
-        guard count > 1 << 17 else { return count }
-        let step = 1 << (Int.bitWidth - count.leadingZeroBitCount - 2)
-        return (count + step - 1) / step * step
-    }
-
-    func take() -> Data {
-        var data = Data(capacity: Self.reusableCapacity(pixels.reduce(writer.count * 4) { $0 + $1.data.count }))
-        var start = 0
-        for index in pixels.indices {
-            writer.appendBytes(start ..< pixels[index].wordOffset, to: &data)
-            data.append(pixels[index].data)
-            pixels[index].data = Data()
-            start = pixels[index].wordOffset
-        }
-        writer.appendBytes(start ..< writer.count, to: &data)
+    func take() -> [NSData] {
+        let parts = GPUIDisplaySegments.segments(pixels, count: writer.count, isEmpty: { $0.length == 0 }) { writer.bytes($0) as NSData }
         pixels.removeAll()
-        return data
+        return parts
     }
 }
 
@@ -339,7 +292,7 @@ private struct GPUIDisplayListWriter {
         case registerGlyph, releaseGlyph, registerText, releaseText, text, registerColorGlyph
         case keep = 32
         case radialGradient = 64, sweepGradient, beginMask, maskContent, endMask
-        case backdrop, beginShadow, endShadow, pushBlend, popBlend, pushLayer, popLayer
+        case backdrop, beginShadow, endShadow, pushBlend, popBlend, pushLayer, popLayer, ring
     }
 
     private var words = ContiguousArray<UInt32>()
@@ -407,7 +360,7 @@ private struct GPUIDisplayListWriter {
     mutating func extendKeep(to count: Int) { words[words.count - 1] = UInt32(count) }
 
     mutating func register(_ image: GPUIImageUpload) {
-        record(.registerImage, 28 + image.bgra.count)
+        record(.registerImage, 28 + image.bgra.length)
         resource(image.resource)
         word(UInt32(image.width))
         word(UInt32(image.height))
@@ -516,6 +469,18 @@ private struct GPUIDisplayListWriter {
             scalar(path.dashPhase)
             word(UInt32(path.dashes.count))
             for dash in path.dashes { scalar(dash) }
+        case let .ring(ring):
+            record(.ring, 36 + ring.arcs.count * 8)
+            rect(ring.rect)
+            scalar(ring.radius)
+            scalar(ring.width)
+            word(ring.top)
+            word(ring.bottom)
+            word(UInt32(ring.arcs.count))
+            for arc in ring.arcs {
+                scalar(arc.start)
+                scalar(arc.length)
+            }
         case let .text(run):
             record(.text, 44)
             resource(run.resource)
@@ -579,33 +544,33 @@ private struct GPUIDisplayListWriter {
 
     mutating func end() { record(.end) }
 
-    func appendBytes(_ range: Range<Int>, to data: inout Data) {
+    func bytes(_ range: Range<Int>) -> Data {
         #if _endian(little)
         if #available(macOS 10.14.4, *) {
-            let start = data.count
-            data.count += range.count * 4
-            var buffer = data.mutableSpan
-            var tail = buffer._mutatingExtracting(start...)
+            var data = Data(count: range.count * 4)
+            var target = data.mutableSpan
             #if compiler(>=6.4)
             let source = Span<UInt8>(viewing: words.span.extracting(range).bytes)
-            precondition(tail.count == source.count)
-            for i in 0..<source.count { tail[i] = source[i] }
+            precondition(target.count == source.count)
+            for i in 0..<source.count { target[i] = source[i] }
             #else
             let source = words.span.extracting(range)
-            precondition(tail.count == source.count * 4)
+            precondition(target.count == source.count * 4)
             for i in 0..<source.count {
                 let word = source[i]
                 let index = i &* 4
-                tail[index] = UInt8(truncatingIfNeeded: word)
-                tail[index &+ 1] = UInt8(truncatingIfNeeded: word >> 8)
-                tail[index &+ 2] = UInt8(truncatingIfNeeded: word >> 16)
-                tail[index &+ 3] = UInt8(truncatingIfNeeded: word >> 24)
+                target[index] = UInt8(truncatingIfNeeded: word)
+                target[index &+ 1] = UInt8(truncatingIfNeeded: word >> 8)
+                target[index &+ 2] = UInt8(truncatingIfNeeded: word >> 16)
+                target[index &+ 3] = UInt8(truncatingIfNeeded: word >> 24)
             }
             #endif
-            return
+            return data
         }
         #endif
+        var data = Data(capacity: range.count * 4)
         LoomWireBytes.appendWords(Array(words[range]), to: &data)
+        return data
     }
 }
 #endif

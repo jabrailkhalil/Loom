@@ -279,7 +279,7 @@ final class LazyRowResourceTests: XCTestCase {
         let detaches = view.layerDetaches
         view.renderer.scale = window.backingScaleFactor == 1 ? 2 : 1
         view.viewDidChangeBackingProperties()
-        XCTAssertGreaterThan(view.layerDetaches, detaches)
+        XCTAssertEqual(view.layerDetaches, detaches)
         view.update(context: probe.context())
         XCTAssertTrue(list.lazyRows?[0] === row)
         XCTAssertTrue(probe.lifetime("r0") === lifetime)
@@ -460,7 +460,7 @@ final class LazyRowResourceTests: XCTestCase {
         let retiringTop = try XCTUnwrap(wrapper.renderObject as? LoomLayer)
         let host = try XCTUnwrap(retiringTop.superlayer)
         XCTAssertTrue(frozen.superlayer === retiringTop)
-        XCTAssertEqual(Renderer.exitKind(wrapper), "shrink/0.3")
+        XCTAssertEqual(LoomTransition(wrapper.style.transition).exit, LoomTransition("|shrink/0.3").exit)
 
         let third = try XCTUnwrap(probe.stage(token, revision: 3))
         let oldLayout = try XCTUnwrap(probe.registry.layout(second.id))

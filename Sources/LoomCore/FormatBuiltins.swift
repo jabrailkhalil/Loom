@@ -87,6 +87,9 @@ public enum LoomLocaleFormatters {
     private static var percentFormatters: [PercentKey: NumberFormatter] = [:]
     private static var separators: [Locale: Separators] = [:]
     private static var calendars: [TimeZone: Calendar] = [:]
+    #if os(Linux)
+    private static var zoneFiles: [String: Bool] = [:]
+    #endif
 
     private static func cached<Key: Hashable, Entry>(_ table: inout [Key: Entry], _ key: Key, _ make: () -> Entry) -> Entry {
         if let existing = table[key] { return existing }
@@ -108,6 +111,30 @@ public enum LoomLocaleFormatters {
         return LoomDate.zone(value)
     }
 
+    static func formatterZone(_ zone: TimeZone, at date: Date) -> TimeZone {
+        #if os(Windows)
+        return TimeZone(secondsFromGMT: zone.secondsFromGMT(for: date)) ?? LoomDate.utc
+        #elseif os(Linux)
+        return hasFile(zone) ? zone : TimeZone(secondsFromGMT: zone.secondsFromGMT(for: date)) ?? LoomDate.utc
+        #else
+        return zone
+        #endif
+    }
+
+    #if os(Linux)
+    private static func hasFile(_ zone: TimeZone) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cached(&zoneFiles, zone.identifier) { FileManager.default.fileExists(atPath: "/usr/share/zoneinfo/" + zone.identifier) }
+    }
+    #endif
+
+    static func calendar(in zone: TimeZone) -> Calendar {
+        var calendar = Calendar.current
+        calendar.timeZone = zone
+        return calendar
+    }
+
     private static let templateLetters = Set("GyYuUQqMLwWdDFgEecabBhHKkjJmsSAzZOvVXx ',-./:".utf8)
 
     static func isTemplate(_ text: String) -> Bool {
@@ -124,6 +151,7 @@ public enum LoomLocaleFormatters {
     }
 
     static func formatTemplate(_ date: Date, template: String, locale: Locale, timeZone: TimeZone) -> String {
+        let timeZone = formatterZone(timeZone, at: date)
         lock.lock()
         defer { lock.unlock() }
         let key = ZoneLocaleKey(locale: locale, timeZone: timeZone, pattern: template)
@@ -138,13 +166,14 @@ public enum LoomLocaleFormatters {
     }
 
     static func formatPattern(_ date: Date, pattern: String, locale: Locale, timeZone: TimeZone, currentCalendar: Bool) -> String {
+        let timeZone = formatterZone(timeZone, at: date)
         lock.lock()
         defer { lock.unlock() }
         let key = PatternKey(locale: locale, timeZone: timeZone, pattern: pattern, currentCalendar: currentCalendar)
         let formatter = cached(&patternFormatters, key) {
             let f = DateFormatter()
             f.locale = locale
-            if currentCalendar { f.calendar = Calendar.current }
+            if currentCalendar { f.calendar = calendar(in: timeZone) }
             f.timeZone = timeZone
             f.dateFormat = pattern
             return f
@@ -187,7 +216,7 @@ public enum LoomLocaleFormatters {
     }
 
     static func compactNumber(_ value: Int64, locale: Locale) -> String? {
-        if value < 1000 { return "\(value)" }
+        if value.magnitude < 1000 { return "\(value)" }
         return compactNumber(value, iteration: 0).map { $0.replacingOccurrences(of: ".", with: locale.decimalSeparator ?? ".") }
     }
 
@@ -195,7 +224,7 @@ public enum LoomLocaleFormatters {
         let suffixes = ["K", "M", "B", "T"]
         guard iteration < suffixes.count else { return nil }
         let scaled = Double(value / 100) / 10.0
-        guard scaled < 1000 else { return compactNumber(Int64(scaled), iteration: iteration + 1) }
+        guard scaled.magnitude < 1000 else { return compactNumber(Int64(scaled), iteration: iteration + 1) }
         if scaled == 1 { return "\(Int(scaled))\(suffixes[iteration])" }
         var result = "\(scaled * 10 / 10)"
         if result.hasSuffix(".0") { result = String(result.prefix(result.count - 2)) }

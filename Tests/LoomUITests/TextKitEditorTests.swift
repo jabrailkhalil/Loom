@@ -314,6 +314,39 @@ final class TextKitEditorTests: XCTestCase {
         XCTAssertEqual(editor.string, "hi")
     }
 
+    func testDeletingToTheEndOfAParagraphCommitsTheCompositionFirst() {
+        let (editor, view, _) = makeEditor()
+        editor.setAttributedText(NSAttributedString(string: "abc xyz\nnext"))
+        editor.select(NSRange(location: 3, length: 0))
+        view.setMarkedText("文", selectedRange: NSRange(location: 1, length: 0), replacementRange: notFound)
+        view.doCommand(by: #selector(NSResponder.deleteToEndOfParagraph(_:)))
+        XCTAssertFalse(view.hasMarkedText())
+        XCTAssertEqual(editor.string, "abc文\nnext")
+        view.undo(nil)
+        XCTAssertEqual(editor.string, "abc文 xyz\nnext")
+        view.undo(nil)
+        XCTAssertEqual(editor.string, "abc xyz\nnext")
+    }
+
+    func testRejectingACompositionDoesNotDeleteTheRestoredSelection() {
+        let (editor, view, _) = makeEditor()
+        editor.pasteboard = NSPasteboard.withUniqueName()
+        defer { editor.pasteboard.releaseGlobally() }
+        editor.shouldChangeText = { _, text in text.length == 0 }
+        let selection = NSRange(location: 1, length: 2)
+        for command in ["deleteBackward:", "deleteForward:", "delete:", "cut:"] {
+            editor.setAttributedText(NSAttributedString(string: "abcd"))
+            editor.select(selection)
+            view.setMarkedText("文", selectedRange: NSRange(location: 0, length: 1), replacementRange: notFound)
+            view.doCommand(by: NSSelectorFromString(command))
+            XCTAssertFalse(view.hasMarkedText(), command)
+            XCTAssertEqual(editor.string, "abcd", command)
+            XCTAssertEqual(editor.selection, selection, command)
+            XCTAssertFalse(editor.undoManager?.canUndo ?? true, command)
+            XCTAssertNil(editor.pasteboard.string(forType: .string), command)
+        }
+    }
+
     func testTypingCoalescesUntilTheSelectionMoves() {
         let (editor, view, _) = makeEditor()
         for letter in ["a", "b", "c"] { view.insertText(letter, replacementRange: notFound) }
@@ -542,6 +575,26 @@ final class TextKitEditorTests: XCTestCase {
         view.mouseDragged(with: try event(.leftMouseDragged, at: 15, clicks: 2))
         XCTAssertEqual(view.selectedRange(), NSRange(location: 6, length: 11))
         view.mouseUp(with: try event(.leftMouseUp, at: 15, clicks: 2))
+    }
+
+    func testADragSelectionTypesInTheStyleBeforeItsStart() throws {
+        let (editor, view, window) = makeEditor()
+        let bold = NSFont.boldSystemFont(ofSize: 13)
+        let text = NSMutableAttributedString(string: "plain ", attributes: [.font: font])
+        text.append(NSAttributedString(string: "bold", attributes: [.font: bold]))
+        editor.setAttributedText(text)
+        func event(_ type: NSEvent.EventType, at index: Int) throws -> NSEvent {
+            let caret = editor.caretRect(at: index)
+            let point = view.convert(NSPoint(x: caret.minX + 0.5, y: caret.midY), to: nil)
+            return try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber,
+                                                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        view.mouseDown(with: try event(.leftMouseDown, at: 10))
+        view.mouseDragged(with: try event(.leftMouseDragged, at: 2))
+        view.mouseUp(with: try event(.leftMouseUp, at: 2))
+        XCTAssertEqual(editor.selection, NSRange(location: 2, length: 8))
+        view.insertText("x", replacementRange: notFound)
+        XCTAssertEqual(editor.textStorage.attribute(.font, at: 2, effectiveRange: nil) as? NSFont, font)
     }
 
     func testDoubleClickOnTheRightHalfOfTheLastLetterSelectsItsWord() throws {

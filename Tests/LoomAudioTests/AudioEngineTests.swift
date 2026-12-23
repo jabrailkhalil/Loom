@@ -45,6 +45,8 @@ final class AudioEngineTests: XCTestCase {
         engine.engine.outputConnectionPoints(for: node, outputBus: 0).first?.bus
     }
 
+    func inputBus(_ player: LoomAudioPlayer) -> AVAudioNodeBus? { (player as? LoomAudioNodePlayer).flatMap { inputBus($0.node) } }
+
     func testAMixerInUseNeverGetsAHigherInputBus() {
         session.settings.maxVoices = 40
         let clip = tone(0.5)
@@ -178,6 +180,13 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertEqual(plugin.session.stats.plays, 1)
     }
 
+    func testPublicTrustLimitsKeepTheirValues() {
+        XCTAssertEqual(LoomAudio.maxVoices, [.untrusted: 4, .user: 16, .app: 32])
+        XCTAssertEqual(LoomAudio.maxVolume, [.untrusted: 0.5, .user: 1, .app: 1])
+        XCTAssertEqual(LoomAudio.maxEmitters, [.untrusted: 8, .user: 64, .app: 256])
+        XCTAssertEqual(LoomAudioEngine.sampleRate, 48000)
+    }
+
     func testNaNDeclaredVolumeStaysFiniteAfterAudioVolume() throws {
         let source = """
         import audio
@@ -291,6 +300,17 @@ final class AudioEngineTests: XCTestCase {
         for i in 0..<4 { session.play(tone(1, freq: 900 + Double(i)), key: "l\(i)", loop: true, limit: 4) }
         XCTAssertFalse(session.play(tone(1, freq: 2000), limit: 4))
         XCTAssertEqual(session.stats.drops, 1)
+    }
+
+    func testAOneShotOfTheOtherVoiceKindIsStolenAtTheVoiceLimit() {
+        var s = session.settings
+        s.maxVoices = 2
+        session.update(settings: s)
+        for i in 0..<2 { XCTAssertTrue(session.play(tone(1, freq: 200 + Double(i) * 50))) }
+        XCTAssertTrue(session.play(tone(1, freq: 400), pitch: 1.5))
+        XCTAssertEqual(session.activeVoices, 2)
+        XCTAssertEqual(session.stats.steals, 1)
+        XCTAssertEqual(session.stats.drops, 0)
     }
 
     func testLoweringTheVoiceLimitAppliesToReusedVoices() {
@@ -774,23 +794,5 @@ final class AudioEngineTests: XCTestCase {
         XCTAssertTrue(session.voices[0].spatial)
         let out = render(0.4)
         XCTAssertEqual(rms(out, channel: 0, from: 4800, to: 14400), 0.1 * 0.7071, accuracy: 0.03)
-    }
-
-    func testBuiltinsSynthesizeDeterministically() {
-        for name in LoomAudioSynth.names {
-            let full = "builtin:" + name
-            if LoomAudioSynth.isLarge(full) { continue }
-            let a = LoomAudioSynth.make(full)!
-            let b = LoomAudioSynth.make(full)!
-            XCTAssertGreaterThan(a.frames, 1000, name)
-            XCTAssertGreaterThan(a.peak(), 0.05, name)
-            XCTAssertLessThanOrEqual(a.peak(), 1.5, name)
-            XCTAssertEqual(a.samples(channel: 0)[a.frames / 3], b.samples(channel: 0)[b.frames / 3], name)
-        }
-        XCTAssertNil(LoomAudioSynth.make("builtin:nope"))
-        XCTAssertNil(LoomAudioSynth.make("coin"))
-        let music = LoomAudioSynth.make("builtin:music1")!
-        XCTAssertEqual(music.channels, 2)
-        XCTAssertEqual(music.duration, 8, accuracy: 0.01)
     }
 }

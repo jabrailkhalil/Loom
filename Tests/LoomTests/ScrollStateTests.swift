@@ -4,9 +4,8 @@ import XCTest
 final class ScrollStateTests: XCTestCase {
     private func order(_ planes: [LoomScrollPlane]) -> [LoomScrollPlane] {
         var planes = planes
-        for plane in [LoomScrollPlane.overlay, .raised] {
-            guard let move = LoomScrollPlane.move(plane, in: planes), let index = planes.firstIndex(of: plane) else { continue }
-            planes.remove(at: index)
+        for (index, move) in LoomScrollPlane.restack(planes) {
+            let plane = planes.remove(at: index)
             switch move {
             case let .below(ceiling): planes.insert(plane, at: index < ceiling ? ceiling - 1 : ceiling)
             case .top: planes.append(plane)
@@ -32,6 +31,25 @@ final class ScrollStateTests: XCTestCase {
         XCTAssertNil(LoomScrollPlane.move(.raised, in: planes))
         XCTAssertNil(LoomScrollPlane.move(.raised, in: [.media]))
         XCTAssertNil(LoomScrollPlane.move(.overlay, in: []))
+        XCTAssertTrue(LoomScrollPlane.restack(planes).isEmpty)
+        XCTAssertEqual(LoomScrollPlane.restack([.overlay, .media, .above]).map(\.move), [.below(2)])
+    }
+
+    func testTheRaisedLayerGoesUnderTheFirstPlaneAboveIt() {
+        XCTAssertEqual(LoomScrollPlane.ceiling(of: .raised, in: [.media, .overlay, .above]), 1)
+        XCTAssertEqual(LoomScrollPlane.ceiling(of: .raised, in: [.media, .media, .above, .overlay]), 2)
+        XCTAssertEqual(LoomScrollPlane.ceiling(of: .overlay, in: [.overlay, .media, .above]), 2)
+        XCTAssertNil(LoomScrollPlane.ceiling(of: .overlay, in: [.media, .overlay, .raised]))
+        XCTAssertNil(LoomScrollPlane.ceiling(of: .raised, in: [.media, .media]))
+        XCTAssertNil(LoomScrollPlane.ceiling(of: .raised, in: []))
+    }
+
+    func testAViewMovesOnlyWhenItIsNotDirectlyBelowItsCeiling() {
+        XCTAssertEqual(LoomScrollPlane.move(from: 0, below: 2, count: 3), .below(2))
+        XCTAssertNil(LoomScrollPlane.move(from: 1, below: 2, count: 3))
+        XCTAssertEqual(LoomScrollPlane.move(from: 2, below: 1, count: 3), .below(1))
+        XCTAssertEqual(LoomScrollPlane.move(from: 1, below: nil, count: 3), .top)
+        XCTAssertNil(LoomScrollPlane.move(from: 2, below: nil, count: 3))
     }
 
     func testSwapKeepsTheSideMotionAndInsetAndReplacesTheRow() {

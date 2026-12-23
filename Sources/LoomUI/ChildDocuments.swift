@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCore
 
 public final class LoomChildDocument {
@@ -30,11 +30,8 @@ public final class LoomChildDocument {
     }
 
     func makeView(parentTrust: LoomTrust, theme: LoomTheme, state: Value) -> LoomView {
-        let trust = min(self.trust, parentTrust)
-        var initial = initialState
-        if case let .record(fields) = state {
-            for (name, value) in fields { initial[name] = value }
-        }
+        let trust = LoomChildDocumentPolicy.trust(self.trust, parent: parentTrust)
+        let initial = LoomChildDocumentPolicy.initialState(initialState, state: state)
         let view: LoomView
         if var context {
             context.theme = theme
@@ -47,14 +44,9 @@ public final class LoomChildDocument {
     }
 }
 
-struct LoomPendingChildView {
-    weak var element: Element?
-    let control: LoomChildDocumentControl
-}
-
-final class LoomChildDocumentControl: LoomNativeControl {
+final class LoomChildDocumentControl: LoomHostProvider {
     let child: LoomView
-    let view = NSView()
+    let nativeHost: LoomHost
     let followsAncestorOpacity: Bool
     let followsAncestorMotion: Bool
     let followsAncestorTransforms: Bool
@@ -71,20 +63,14 @@ final class LoomChildDocumentControl: LoomNativeControl {
         followsAncestorTransforms = spec.followsAncestorTransforms
         drawsOutsideFrame = spec.drawsOutsideFrame
         hitPolicy = spec.hitPolicy
-        child.frame = view.bounds
-        child.autoresizingMask = [.width, .height]
-        view.addSubview(child)
-        if drawsOutsideFrame, #available(macOS 14.0, *) {
-            view.clipsToBounds = false
-            child.clipsToBounds = false
-        }
+        nativeHost = child.makeChildDocumentHost(drawsOutsideFrame: spec.drawsOutsideFrame)
     }
 
     func update(_ element: Element, theme: LoomTheme, animated: Bool) {
-        if themeIdentity != theme.identity {
-            if themeIdentity != nil { child.theme = theme }
-            themeIdentity = theme.identity
+        if LoomChildDocumentPolicy.shouldApplyTheme(previous: themeIdentity, next: theme.identity) {
+            child.theme = theme
         }
+        themeIdentity = theme.identity
         write(element.style.embedState)
     }
 
@@ -92,12 +78,8 @@ final class LoomChildDocumentControl: LoomNativeControl {
         guard next != state else { return }
         let previous = state
         state = next
-        guard case let .record(fields) = next else { return }
-        let old: LoomRecord? = { if case let .record(r) = previous { return r } else { return nil } }()
-        var changed = false
-        for (name, value) in fields where old?[name] != value {
+        let changed = LoomChildDocumentPolicy.writeChanges(from: previous, to: next) { name, value in
             child.runtime.set(name, value)
-            changed = true
         }
         if changed { child.updateNow() }
     }
@@ -110,16 +92,18 @@ extension LoomView {
     }
 
     func childDocumentsChanged(from old: [String: LoomChildDocument]) {
-        if !childDocuments.isEmpty { renderer.nativeKinds.insert(.media) } else if media == nil { renderer.nativeKinds.remove(.media) }
+        if let register = LoomChildDocumentPolicy.mediaRegistration(hasDocuments: !childDocuments.isEmpty, hasFactory: media != nil) {
+            if register { renderer.nativeKinds.insert(.media) } else { renderer.nativeKinds.remove(.media) }
+        }
         textSystem.measureChildDocument = childDocuments.isEmpty ? nil : { [weak self] element, maxWidth in self?.measureChildDocument(element, maxWidth: maxWidth) }
-        let replaced = old.keys.filter { name in childDocuments[name].map { $0 !== old[name] } == true }
-        let names = Set(old.keys).symmetricDifference(childDocuments.keys).union(replaced)
+        let changes = LoomChildDocumentChanges.compare(old, childDocuments)
+        guard !changes.isEmpty else { return }
         var affected = false
         runtime.root.forEachDescendant { e in
-            guard e.kind == .media, names.contains(e.style.image) else { return }
-            pendingChildViews[ObjectIdentifier(e)] = nil
-            if replaced.contains(e.style.image), let control = releaseNativeControl(for: e) {
-                control.view.removeFromSuperview()
+            guard e.kind == .media, let change = changes[e.style.image] else { return }
+            pendingChildViews.take(for: e)
+            if change == .replaced, let control = releaseNativeControl(for: e) {
+                control.removeHostedView()
                 releasedNatives.remove(e)
             }
             e.invalidateLayout()
@@ -132,43 +116,22 @@ extension LoomView {
 
     func makeChildDocumentControl(_ e: Element) -> LoomNativeControl? {
         guard let spec = childDocuments[e.style.image] else { return nil }
-        if let pending = pendingChildViews.removeValue(forKey: ObjectIdentifier(e)), pending.element === e { return pending.control }
+        if let pending = pendingChildViews.take(for: e) { return pending }
         return LoomChildDocumentControl(child: spec.makeView(parentTrust: trust, theme: theme, state: e.style.embedState), state: e.style.embedState, spec: spec)
-    }
-
-    func overflowingChildHit(_ point: NSPoint) -> NSView? {
-        guard !childDocuments.isEmpty else { return nil }
-        for control in natives.values {
-            guard let control = control as? LoomChildDocumentControl, control.drawsOutsideFrame, control.hitPolicy != .none else { continue }
-            let child = control.child
-            guard let host = child.superview, !child.isHiddenOrHasHiddenAncestor else { continue }
-            let inHost = host.convert(point, from: superview)
-            guard !child.frame.contains(inHost) else { continue }
-            let local = child.convert(inHost, from: host)
-            for sub in child.subviews.reversed() where !sub.isHidden {
-                if let hit = sub.hitTest(local) { return hit }
-            }
-            if control.hitPolicy == .view, child.interactiveElement(at: local) != nil { return child }
-        }
-        return nil
     }
 
     func measureChildDocument(_ e: Element, maxWidth: CGFloat) -> CGSize? {
         guard let spec = childDocuments[e.style.image] else { return nil }
-        let id = ObjectIdentifier(e)
         let control: LoomChildDocumentControl
-        if let hosted = natives[id] as? LoomChildDocumentControl {
-            control = hosted
-        } else if let pending = pendingChildViews[id], pending.element === e {
-            control = pending.control
+        if let made = natives[ObjectIdentifier(e)] as? LoomChildDocumentControl ?? pendingChildViews.control(for: e) {
+            control = made
         } else {
-            pendingChildViews = pendingChildViews.filter { $0.value.element != nil }
             control = LoomChildDocumentControl(child: spec.makeView(parentTrust: trust, theme: theme, state: e.style.embedState), state: e.style.embedState, spec: spec)
-            pendingChildViews[id] = LoomPendingChildView(element: e, control: control)
+            pendingChildViews.hold(control, for: e)
         }
         control.write(e.style.embedState)
         let child = control.child
-        let width = maxWidth.isFinite ? maxWidth : 10_000
+        let width = LoomChildDocumentPolicy.measurementWidth(maxWidth)
         return child.layoutEngine.size(child.runtime.root, CGSize(width: width, height: .infinity))
     }
 }

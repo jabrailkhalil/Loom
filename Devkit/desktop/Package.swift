@@ -19,7 +19,9 @@ let rpaths: [LinkerSetting] = [
 #endif
 
 #if os(Linux)
-let hostLibrary: [LinkerSetting] = [.unsafeFlags(["-L", library]), .linkedLibrary("loom_gpui"), .linkedLibrary("xcb"), .linkedLibrary("xkbcommon"), .linkedLibrary("xkbcommon-x11")]
+let hostLibrary: [LinkerSetting] = [.unsafeFlags(["-L", library]), .linkedLibrary("loom_gpui"), .linkedLibrary("xcb"), .linkedLibrary("xkbcommon"), .linkedLibrary("xkbcommon-x11"), .linkedLibrary("asound")]
+#elseif os(macOS)
+let hostLibrary: [LinkerSetting] = [.unsafeFlags(["-L", library]), .linkedLibrary("loom_gpui"), .linkedFramework("Carbon"), .linkedFramework("UserNotifications")]
 #else
 let hostLibrary: [LinkerSetting] = [.unsafeFlags(["-L", library]), .linkedLibrary("loom_gpui")]
 #endif
@@ -43,7 +45,7 @@ let package = Package(
         .testTarget(name: "LoomDesktopTests", dependencies: ["LoomDesktop"], linkerSettings: secondTestLink),
         .executableTarget(
             name: "LoomDesktop",
-            dependencies: ["CLoomHost", .product(name: "LoomCore", package: "Loom"), .product(name: "LoomCompiler", package: "Loom"), .product(name: "LoomBenchScenes", package: "Loom")],
+            dependencies: ["CLoomHost", .product(name: "LoomCore", package: "Loom"), .product(name: "LoomCompiler", package: "Loom"), .product(name: "LoomGeometry", package: "Loom"), .product(name: "LoomCoreAnimation", package: "Loom"), .product(name: "LoomBenchScenes", package: "Loom"), .product(name: "LoomAudio", package: "Loom", condition: .when(platforms: [.linux, .windows]))],
             swiftSettings: Context.environment["LOOM_HOST_CAPTURE"] == "0" ? [] : [.define("LOOM_CAPTURE")],
             linkerSettings: hostLink
         ),
@@ -57,7 +59,7 @@ if let rust = Context.environment["LOOM_ANDROID"] {
         .target(name: "CLoomHost"),
         .target(
             name: "LoomAndroid",
-            dependencies: ["CLoomHost", .product(name: "LoomCore", package: "Loom"), .product(name: "LoomCompiler", package: "Loom")],
+            dependencies: ["CLoomHost", .product(name: "LoomCore", package: "Loom"), .product(name: "LoomCompiler", package: "Loom"), .product(name: "LoomGeometry", package: "Loom")],
             path: "Sources/LoomDesktop",
             exclude: ["Window.swift", "main.swift"],
             linkerSettings: [
@@ -72,16 +74,19 @@ if let rust = Context.environment["LOOM_ANDROID"] {
     package.dependencies.append(.package(name: "PlatformIsolation", path: services + "/../PlatformIsolation"))
     package.targets.first { $0.name == "WindowsClipboard" }?.dependencies.append(.product(name: "IsolatedProcess", package: "PlatformIsolation"))
     #endif
+    package.targets += [
+        .target(name: "HostInput"),
+        .testTarget(name: "HostInputTests", dependencies: ["HostInput"]),
+    ]
+    package.targets.first { $0.name == "WindowsClipboard" }?.dependencies.append("HostInput")
     for target in package.targets where target.name != "CLoomHost" {
         target.swiftSettings = (target.swiftSettings ?? []) + [.define("LOOM_PLATFORM_SERVICES")]
         target.dependencies.append(.product(name: "PlatformServices", package: "PlatformServices"))
         if target.name == "LoomDesktop" { target.dependencies.append("WindowsClipboard") }
-        #if os(Windows)
         target.dependencies.append(.product(name: "PlatformWindows", package: "PlatformServices"))
-        #endif
     }
     #if os(Linux)
-    let linux: [Target.Dependency] = ["CLoomHost", .product(name: "PlatformServices", package: "PlatformServices"), .product(name: "PlatformLinux", package: "PlatformServices")]
+    let linux: [Target.Dependency] = ["CLoomHost", "HostInput", .product(name: "PlatformServices", package: "PlatformServices"), .product(name: "PlatformLinux", package: "PlatformServices")]
     package.targets += [
         .target(name: "LinuxPortal", dependencies: linux),
         .testTarget(name: "LinuxPortalTests", dependencies: linux + ["LinuxPortal"], linkerSettings: hostLink),

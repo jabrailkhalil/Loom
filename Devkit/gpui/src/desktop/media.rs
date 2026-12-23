@@ -1,7 +1,7 @@
 use super::stage::{self, corners, rect};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{App, BgraImage, Bounds, Corners, ImageFrame, Pixels, RenderImage, Window};
-use loom_media::{loom_media_close, loom_media_duration, loom_media_frame_at, loom_media_height, loom_media_open_path, loom_media_width};
+use loom_media::{loom_media_close, loom_media_duration, loom_media_frame_at, loom_media_frame_count, loom_media_height, loom_media_open_path, loom_media_take_still, loom_media_width};
 use safer_ffi::prelude::*;
 use std::{
     cell::RefCell,
@@ -14,6 +14,11 @@ use std::{
     time::Duration,
 };
 
+mod pattern;
+mod pixels;
+mod soft;
+use soft::{Soft, decoded, reduced};
+
 const WORKERS: usize = 4;
 const TICK: f64 = 1. / 60.;
 
@@ -24,43 +29,52 @@ struct Pixmap {
 }
 
 enum PixmapData {
-    Rgba { bytes: Vec<u8>, has_alpha: bool },
-    Opaque(Arc<RenderImage>),
+    Rgba(Vec<u8>),
+    Shared { image: Arc<RenderImage>, translucent: bool },
 }
 
 impl Pixmap {
     fn from_rgba(width: u32, height: u32, bytes: Vec<u8>) -> Self {
-        Self { width, height, data: PixmapData::Rgba { bytes, has_alpha: false } }
+        Self { width, height, data: PixmapData::Rgba(bytes) }
     }
 
-    fn share_if_opaque(&mut self) -> Option<Arc<RenderImage>> {
-        let (bytes, has_alpha) = match &mut self.data {
-            PixmapData::Rgba { bytes, has_alpha } => (bytes, has_alpha),
-            PixmapData::Opaque(image) => return Some(Arc::clone(image)),
+    fn neutral(&mut self) -> Option<Arc<RenderImage>> {
+        let mut bgra = match &mut self.data {
+            PixmapData::Rgba(bytes) => std::mem::take(bytes),
+            PixmapData::Shared { image, .. } => return Some(Arc::clone(image)),
         };
-        if *has_alpha || bytes.chunks_exact(4).any(|pixel| pixel[3] != 255) {
-            *has_alpha = true;
-            return None;
-        }
-        let mut bgra = std::mem::take(bytes);
-        for pixel in bgra.chunks_exact_mut(4) {
+        let pixels = bgra.as_chunks::<4>().0;
+        let translucent = pixels.iter().position(|p| p[3] != 255)
+            .is_some_and(|start| pixels[start..].iter().any(|p| !matches!(p[3], 0 | 255)));
+        for pixel in bgra.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
         }
-        let frame = ImageFrame::from_bgra(self.width, self.height, bgra, Duration::ZERO).ok()?;
-        let image = Arc::new(RenderImage::from_frames([frame]));
-        self.data = PixmapData::Opaque(Arc::clone(&image));
+        let image = if translucent {
+            BgraImage::from_premultiplied_bgra(self.width, self.height, bgra)
+        } else {
+            BgraImage::from_bgra(self.width, self.height, bgra)
+        }.ok()?;
+        let image = Arc::new(RenderImage::from_frames([ImageFrame { image, delay: Duration::ZERO }]));
+        self.data = PixmapData::Shared { image: Arc::clone(&image), translucent };
         Some(image)
     }
 }
 
+struct Decoded {
+    pixels: Pixmap,
+    reduced: Option<Pixmap>,
+}
+
 enum Job {
     Open(u64, u32, String),
-    Frame(u64, u32, u64, i64),
+    Frame(u64, u32, u64, i64, bool),
+    Reduce(u64, u32, i64, Arc<RenderImage>, (u32, u32), bool),
 }
 
 enum Done {
     Opened(u64, u32, u64),
-    Frame(u64, u32, i64, Option<Pixmap>),
+    Frame(u64, u32, i64, Option<Decoded>),
+    Reduced(u64, u32, i64, Option<Pixmap>),
 }
 
 struct Pool {
@@ -89,8 +103,10 @@ fn work(jobs: &Mutex<Receiver<Job>>) {
         let mut done = match job {
             Job::Open(generation, id, path) => (generation == GENERATION.load(Ordering::Acquire))
                 .then(|| Done::Opened(generation, id, loom_media_open_path(path.as_bytes().into()))),
-            Job::Frame(generation, id, media, tick) => (generation == GENERATION.load(Ordering::Acquire))
-                .then(|| Done::Frame(generation, id, tick, frame(media, tick as f64 * TICK))),
+            Job::Frame(generation, id, media, tick, softens) => (generation == GENERATION.load(Ordering::Acquire))
+                .then(|| Done::Frame(generation, id, tick, decoded(media, tick as f64 * TICK, softens))),
+            Job::Reduce(generation, id, tick, image, size, translucent) => (generation == GENERATION.load(Ordering::Acquire))
+                .then(|| Done::Reduced(generation, id, tick, reduced(&image, size, translucent))),
         };
         let mut stale_handle = 0;
         if let Ok(mut state) = POOL.done.lock() {
@@ -99,7 +115,7 @@ fn work(jobs: &Mutex<Receiver<Job>>) {
                 let current = GENERATION.load(Ordering::Acquire);
                 match result {
                     Done::Opened(generation, _, handle) if generation != current => stale_handle = handle,
-                    Done::Frame(generation, _, _, _) if generation != current => {}
+                    Done::Frame(generation, ..) | Done::Reduced(generation, ..) if generation != current => {}
                     result => state.1.push(result),
                 }
             }
@@ -117,6 +133,9 @@ fn work(jobs: &Mutex<Receiver<Job>>) {
 }
 
 fn frame(media: u64, seconds: f64) -> Option<Pixmap> {
+    if let Some((width, height, bytes)) = loom_media_take_still(media) {
+        return Some(Pixmap::from_rgba(width, height, bytes));
+    }
     let (width, height) = (loom_media_width(media), loom_media_height(media));
     let mut data = vec![0; width as usize * height as usize * 4];
     if !loom_media_frame_at(media, seconds, data.as_mut_slice().into()) {
@@ -157,6 +176,7 @@ struct Media {
     handle: u64,
     failed: bool,
     duration: f64,
+    frames: u32,
     size: (u32, u32),
     wanted: Option<i64>,
     tick: i64,
@@ -165,6 +185,11 @@ struct Media {
     used: HashSet<(u32, u8)>,
     painted: bool,
     idle: u32,
+    softens: bool,
+    reducing: bool,
+    reduced: Option<Pixmap>,
+    soft: Vec<Soft>,
+    texture: Option<pattern::Texture>,
 }
 
 #[derive(Default)]
@@ -181,9 +206,9 @@ thread_local! {
 
 pub struct Draw {
     pub bounds: Bounds<Pixels>,
-    image: Bounds<Pixels>,
-    radii: Corners<Pixels>,
-    data: Arc<RenderImage>,
+    pub image: Bounds<Pixels>,
+    pub radii: Corners<Pixels>,
+    pub data: Arc<RenderImage>,
 }
 
 impl PartialEq for Draw {
@@ -193,6 +218,24 @@ impl PartialEq for Draw {
 }
 
 impl Draw {
+    #[cfg(test)]
+    pub fn data(&self) -> Arc<RenderImage> {
+        Arc::clone(&self.data)
+    }
+
+    pub fn whole(bounds: Bounds<Pixels>, data: Arc<RenderImage>) -> Self {
+        Self { bounds, image: bounds, radii: Corners::default(), data }
+    }
+
+    pub fn fitted(bounds: Bounds<Pixels>, radii: Corners<Pixels>, data: Arc<RenderImage>) -> Self {
+        Self {
+            bounds,
+            image: bounds,
+            radii,
+            data,
+        }
+    }
+
     pub fn paint(&self, window: &mut Window) {
         if let Err(e) = window.paint_image(self.bounds, self.image, self.radii, self.data.clone(), 0, false) {
             eprintln!("Loom image: {e}");
@@ -210,7 +253,7 @@ pub fn cpu_bytes() -> usize {
         s.items.iter().fold(0, |sum, media| {
             let Some(pixmap) = &media.pixels else { return sum };
             let copies = media.prepared.values().filter(|image| {
-                !matches!(&pixmap.data, PixmapData::Opaque(original) if Arc::ptr_eq(original, image))
+                !matches!(&pixmap.data, PixmapData::Shared { image: original, .. } if Arc::ptr_eq(original, image))
             }).count();
             sum + crate::budget::pixmap_bytes(pixmap.width, pixmap.height) * (1 + copies)
         })
@@ -218,6 +261,7 @@ pub fn cpu_bytes() -> usize {
 }
 
 pub fn reset() {
+    pixels::reset();
     let next = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
     STORE.with_borrow_mut(|s| {
         s.generation = next;
@@ -237,6 +281,10 @@ pub fn reset() {
             loom_media_close(handle);
         }
     }
+}
+
+pub fn retire(image: Arc<RenderImage>) {
+    STORE.with_borrow_mut(|s| s.retired.push(image));
 }
 
 fn apply(done: Vec<Done>) -> Vec<Arc<RenderImage>> {
@@ -262,17 +310,30 @@ fn apply(done: Vec<Done>) -> Vec<Arc<RenderImage>> {
                     media.handle = handle;
                     media.failed = handle == 0;
                     media.duration = loom_media_duration(handle);
+                    media.frames = loom_media_frame_count(handle);
                     media.size = (loom_media_width(handle), loom_media_height(handle));
                 }
-                Done::Frame(generation, id, tick, pixels) => {
+                Done::Reduced(generation, id, tick, reduced) => {
+                    if generation == s.generation
+                        && let Some(media) = s.items.get_mut(id as usize)
+                        && media.tick == tick
+                        && media.reducing
+                    {
+                        media.reduced = reduced;
+                        media.reducing = false;
+                    }
+                }
+                Done::Frame(generation, id, tick, decoded) => {
                     if generation != s.generation {
                         continue;
                     }
                     let Some(media) = s.items.get_mut(id as usize) else { continue };
                     media.wanted = None;
                     media.tick = tick;
-                    if pixels.is_some() {
-                        media.pixels = pixels;
+                    if let Some(Decoded { pixels, reduced }) = decoded {
+                        media.pixels = Some(pixels);
+                        media.reduced = reduced;
+                        media.reducing = false;
                         s.retired.extend(media.prepared.drain().map(|(_, image)| image));
                         media.used.clear();
                     } else {
@@ -289,17 +350,12 @@ fn retire_idle(store: &mut Store) {
     for media in &mut store.items {
         if media.painted {
             media.idle = 0;
-            let stale: Vec<_> = media
-                .prepared
-                .keys()
-                .copied()
-                .filter(|key| !media.used.contains(key))
-                .collect();
-            for key in stale {
-                if let Some(image) = media.prepared.remove(&key) {
-                    store.retired.push(image);
-                }
-            }
+            store.retired.extend(
+                media
+                    .prepared
+                    .extract_if(|key, _| !media.used.contains(key))
+                    .map(|(_, image)| image),
+            );
         } else {
             media.idle = media.idle.saturating_add(1);
             if media.idle >= crate::budget::PREPARED_IDLE_SWEEPS {
@@ -310,6 +366,8 @@ fn retire_idle(store: &mut Store) {
         }
         media.used.clear();
         media.painted = false;
+        media.retire_soft(&mut store.retired);
+        media.retire_texture();
     }
 }
 
@@ -320,6 +378,7 @@ pub fn sweep(cx: &mut App, window: &mut Window) {
         retire_idle(s);
         retired.extend(std::mem::take(&mut s.retired));
     });
+    retired.extend(pixels::sweep());
     for image in retired {
         cx.drop_image(image, Some(window));
     }
@@ -327,37 +386,41 @@ pub fn sweep(cx: &mut App, window: &mut Window) {
 
 fn prepare(pixels: &mut Pixmap, tint: u32, opacity: u8) -> Option<Arc<RenderImage>> {
     let [tr, tg, tb, ta] = tint.to_be_bytes();
-    if ta == 0 && opacity == 255 && let Some(image) = pixels.share_if_opaque() {
-        return Some(image);
+    if ta == 0 && opacity == 255 {
+        return pixels.neutral();
     }
     let strength = u32::from(opacity) * if ta > 0 { u32::from(ta) } else { 255 } / 255;
-    let (mut data, rgba) = match &pixels.data {
-        PixmapData::Rgba { bytes, .. } => (bytes.clone(), true),
-        PixmapData::Opaque(image) => (image.as_bytes(0)?.to_vec(), false),
+    let source = match &pixels.data {
+        PixmapData::Rgba(bytes) => bytes.as_slice(),
+        PixmapData::Shared { image, .. } => image.as_bytes(0)?,
     };
-    if ta > 0 {
+    let data = if ta > 0 {
         let tinted: [[u8; 4]; 256] = std::array::from_fn(|alpha| {
             let alpha = alpha as u32;
             let channel = |color| (u32::from(color) * alpha / 255 * strength / 255) as u8;
             [channel(tb), channel(tg), channel(tr), (alpha * strength / 255) as u8]
         });
-        for pixel in data.as_chunks_mut::<4>().0 {
-            *pixel = tinted[usize::from(pixel[3])];
-        }
-    } else if rgba {
-        for p in data.chunks_exact_mut(4) {
-            if strength < 255 {
-                for c in p.iter_mut() {
-                    *c = (u32::from(*c) * strength / 255) as u8;
-                }
-            }
-            p.swap(0, 2);
-        }
+        source.as_chunks::<4>().0.iter().map(|p| tinted[usize::from(p[3])]).collect::<Vec<_>>().into_flattened()
+    } else if matches!(&pixels.data, PixmapData::Shared { translucent: true, .. }) {
+        let faded = |&[b, g, r, a]: &[u8; 4]| {
+            let alpha = u16::from(a);
+            let scale = |channel: u16| (channel * u16::from(opacity) / 255) as u8;
+            let premultiplied = |channel| (u16::from(channel) * alpha).div_ceil(255);
+            [scale(premultiplied(b)), scale(premultiplied(g)), scale(premultiplied(r)), scale(alpha)]
+        };
+        source.as_chunks::<4>().0.iter().map(faded).collect::<Vec<_>>().into_flattened()
     } else {
+        let mut data = source.to_vec();
+        if matches!(pixels.data, PixmapData::Rgba(_)) {
+            for pixel in data.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
         for channel in &mut data {
             *channel = (u32::from(*channel) * strength / 255) as u8;
         }
-    }
+        data
+    };
     let image = BgraImage::from_premultiplied_bgra(pixels.width, pixels.height, data).ok()?;
     Some(Arc::new(RenderImage::from_frames([ImageFrame { image, delay: Duration::ZERO }])))
 }
@@ -405,6 +468,25 @@ pub fn loom_image_duration(id: u32) -> f64 {
 }
 
 #[ffi_export]
+pub fn loom_image_frame_count(id: u32) -> u32 {
+    read(id, |m| m.frames)
+}
+
+fn playback_tick(time: f64, duration: f64) -> i64 {
+    if !time.is_finite() || time <= 0. || duration <= 0. {
+        return 0;
+    }
+    if time == (time / duration).round() * duration {
+        return 0;
+    }
+    let position = time % duration;
+    let loop_start = time - position;
+    let nearest = (position / TICK).round();
+    let boundary = nearest * TICK;
+    nearest as i64 - i64::from(boundary >= duration || time < loop_start + boundary)
+}
+
+#[ffi_export]
 pub fn loom_image_paint(
     id: u32,
     time: f64,
@@ -429,11 +511,10 @@ pub fn loom_image_paint(
         if media.handle == 0 {
             return None;
         }
-        let time = if media.duration > 0. && time.is_finite() { time.max(0.) % media.duration } else { 0. };
-        let tick = (time / TICK).floor() as i64;
+        let tick = playback_tick(time, media.duration);
         if media.wanted.is_none() && !media.failed && (media.pixels.is_none() || media.tick != tick) {
             media.wanted = Some(tick);
-            submit(Job::Frame(s.generation, index, media.handle, tick));
+            submit(Job::Frame(s.generation, index, media.handle, tick, media.softens));
         }
         media.painted = true;
         media.idle = 0;
@@ -446,11 +527,7 @@ pub fn loom_image_paint(
         let pixels = media.pixels.as_mut()?;
         let image = prepare(pixels, tint, key.1)?;
         if media.prepared.len() >= crate::budget::PREPARED_COPY_CAP {
-            let neutral = if matches!(&pixels.data, PixmapData::Opaque(_)) {
-                media.prepared.remove(&(0, 255))
-            } else {
-                None
-            };
+            let neutral = media.prepared.remove(&(0, 255));
             s.retired.extend(media.prepared.drain().map(|(_, image)| image));
             if let Some(neutral) = neutral {
                 media.prepared.insert((0, 255), neutral);
@@ -478,9 +555,10 @@ pub mod tests {
         TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn fixture() -> String {
+    fn fixture(name: &str) -> String {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../media/fixtures/sample.png")
+            .join("../media/fixtures")
+            .join(name)
             .to_string_lossy()
             .into_owned()
     }
@@ -494,7 +572,7 @@ pub mod tests {
         let _ = apply(done);
     }
 
-    fn wait_until(mut ready: impl FnMut() -> bool) {
+    pub fn wait_until(mut ready: impl FnMut() -> bool) {
         for _ in 0..200 {
             drain();
             if ready() {
@@ -564,7 +642,7 @@ pub mod tests {
                 old_generation,
                 0,
                 99,
-                Some(Pixmap::from_rgba(1, 1, vec![255; 4])),
+                Some(Decoded { pixels: Pixmap::from_rgba(1, 1, vec![255; 4]), reduced: None }),
             ),
         ]);
         assert_eq!(loom_media_width(stale_handle), 0);
@@ -581,15 +659,58 @@ pub mod tests {
     }
 
     #[test]
+    fn playback_ticks_do_not_advance_before_the_boundary() {
+        for start in [0., 1., 2., 60.] {
+            for tick in 1..60 {
+                let time = start + tick as f64 * TICK;
+                assert_eq!(playback_tick(time.next_down(), 1.), tick - 1);
+                assert_eq!(playback_tick(time, 1.), tick);
+            }
+        }
+        assert_eq!(playback_tick(4.5_f64.next_down(), 0.9), 53);
+        assert_eq!(playback_tick(4.5, 0.9), 0);
+        assert_eq!(playback_tick(1., 0.), 0);
+        for time in [-1., 0., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(playback_tick(time, 1.), 0);
+        }
+    }
+
+    #[test]
+    fn looping_gif_changes_frames_at_the_same_tick_on_each_pass() {
+        let _guard = exclusive();
+        reset();
+        let id = open_path(&fixture("sample.gif"));
+        wait_until(|| loom_image_state(id) == 1);
+        assert_eq!(loom_image_frame_count(id), 4);
+        let handle = read(id, |media| media.handle);
+        for (time, expected_tick) in [(0.3, 18), (2.299999, 17), (2.3, 18), (3., 0)] {
+            loom_image_paint(id, time, 0., 0., 64., 48., 0., 0., 64., 48., 0., 0., 0., 0., 0, 1.);
+            wait_until(|| read(id, |media| media.wanted.is_none()));
+            let expected = frame(handle, loom_media::loom_media_clock(handle, time, true)).unwrap();
+            let actual = read(id, |media| {
+                let same_frame = matches!(
+                    (media.pixels.as_ref().map(|pixels| &pixels.data), &expected.data),
+                    (Some(PixmapData::Rgba(actual)), PixmapData::Rgba(bytes)) if actual == bytes
+                );
+                (media.tick, same_frame)
+            });
+            assert_eq!(actual, (expected_tick, true), "time {time}");
+        }
+        reset();
+        stage::reset();
+    }
+
+    #[test]
     fn reset_closes_decoded_media_and_releases_cpu_copies() {
         let _guard = exclusive();
         reset();
-        let id = open_path(&fixture());
+        let id = open_path(&fixture("sample.png"));
         assert_ne!(id, 0);
         wait_until(|| loom_image_state(id) == 1);
+        assert_eq!(loom_image_frame_count(id), 1);
         STORE.with_borrow_mut(|s| {
             let media = &s.items[0];
-            submit(Job::Frame(s.generation, 0, media.handle, 0));
+            submit(Job::Frame(s.generation, 0, media.handle, 0, false));
         });
         wait_until(|| STORE.with_borrow(|s| s.items[0].pixels.is_some()));
         let decoded = cpu_bytes();
@@ -605,6 +726,45 @@ pub mod tests {
         assert_eq!(count(), 0);
         assert_eq!(cpu_bytes(), 0);
         assert_eq!(loom_image_state(id), 0);
+    }
+
+    fn paint_at(id: u32, time: f64) -> bool {
+        loom_image_paint(id, time, 0., 0., 64., 48., 0., 0., 64., 48., 0., 0., 0., 0., 0, 1.)
+    }
+
+    #[test]
+    fn a_painted_still_is_held_once_and_never_decoded_again() {
+        let _guard = exclusive();
+        reset();
+        let id = open_path(&fixture("sample.png"));
+        wait_until(|| paint_at(id, 0.));
+        let handle = STORE.with_borrow(|s| s.items[0].handle);
+        assert_eq!(loom_media_width(handle), 0);
+        for step in 0..500 {
+            assert!(paint_at(id, step as f64 * 0.7), "step {step}");
+            for _ in 0..step % 4 {
+                STORE.with_borrow_mut(retire_idle);
+            }
+            assert!(STORE.with_borrow(|s| s.items[0].wanted.is_none()));
+            assert_eq!(cpu_bytes(), crate::budget::pixmap_bytes(64, 48));
+        }
+        assert_eq!((loom_image_state(id), loom_image_width(id), loom_image_height(id)), (1, 64, 48));
+        reset();
+        assert_eq!((count(), cpu_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn a_painted_animation_keeps_its_decoder() {
+        let _guard = exclusive();
+        reset();
+        let id = open_path(&fixture("sample.gif"));
+        wait_until(|| paint_at(id, 0.));
+        let shown = || STORE.with_borrow(|s| s.items[0].tick);
+        wait_until(|| paint_at(id, 0.5) && shown() == playback_tick(0.5, 1.));
+        let handle = STORE.with_borrow(|s| s.items[0].handle);
+        assert_ne!(loom_media_width(handle), 0);
+        reset();
+        assert_eq!(loom_media_width(handle), 0);
     }
 
     #[test]
@@ -625,7 +785,7 @@ pub mod tests {
         STORE.with_borrow_mut(|s| {
             let media = &mut s.items[0];
             let pixels = media.pixels.as_mut().unwrap();
-            let PixmapData::Opaque(original) = &pixels.data else { panic!("opaque image") };
+            let PixmapData::Shared { image: original, translucent: false } = &pixels.data else { panic!("opaque image") };
             let painted = &media.prepared[&(0, 255)];
             assert!(Arc::ptr_eq(original, painted));
             assert_eq!(painted.as_bytes(0).unwrap(), [16, 48, 96, 255]);
@@ -647,6 +807,53 @@ pub mod tests {
             assert!(!s.retired.iter().any(|retired| Arc::ptr_eq(retired, &cache[&(0, 255)])));
         });
         reset();
+    }
+
+    #[test]
+    fn neutral_translucent_frame_retains_only_the_decoded_buffer() {
+        let _guard = exclusive();
+        reset();
+        let bytes = vec![50, 25, 11, 101, 0, 0, 0, 0];
+        let buffer = bytes.as_ptr();
+        let mut pixels = Pixmap::from_rgba(2, 1, bytes);
+        let neutral = prepare(&mut pixels, 0, 255).unwrap();
+        assert_eq!(neutral.as_bytes(0).unwrap().as_ptr(), buffer);
+        assert_eq!(neutral.as_bytes(0).unwrap(), [27, 63, 126, 101, 0, 0, 0, 0]);
+        STORE.with_borrow_mut(|s| {
+            s.items.push(Media {
+                pixels: Some(pixels),
+                prepared: HashMap::from([((0, 255), neutral.clone())]),
+                ..Media::default()
+            });
+        });
+        assert_eq!(cpu_bytes(), 8);
+        STORE.with_borrow_mut(|s| {
+            retire_idle(s);
+            assert!(s.items[0].prepared.is_empty());
+            let pixels = s.items[0].pixels.as_mut().unwrap();
+            assert!(Arc::ptr_eq(&neutral, &prepare(pixels, 0, 255).unwrap()));
+        });
+        reset();
+    }
+
+    #[test]
+    fn preparing_neutral_first_keeps_every_premultiplied_channel_exact() {
+        let mut bytes = Vec::new();
+        for a in 0..=u8::MAX {
+            for c in 0..=a {
+                bytes.extend_from_slice(&[c, a - c, c / 2, a]);
+            }
+        }
+        let width = u32::try_from(bytes.len() / 4).unwrap();
+        let mut source = Pixmap::from_rgba(width, 1, bytes.clone());
+        let mut shared = Pixmap::from_rgba(width, 1, bytes);
+        let neutral = prepare(&mut shared, 0, 255).unwrap();
+        for (tint, opacity) in [(0, 0), (0, 1), (0, 17), (0, 128), (0, 254), (0x123456ab, 219)] {
+            let expected = prepare(&mut source, tint, opacity).unwrap();
+            let actual = prepare(&mut shared, tint, opacity).unwrap();
+            assert_eq!(actual.as_bytes(0), expected.as_bytes(0));
+        }
+        assert!(Arc::ptr_eq(&neutral, &prepare(&mut shared, 0, 255).unwrap()));
     }
 
     #[test]
@@ -687,7 +894,7 @@ pub mod tests {
     fn fading_image_keeps_prepared_copies_bounded_across_frames() {
         let _guard = exclusive();
         reset();
-        let id = open_path(&fixture());
+        let id = open_path(&fixture("sample.png"));
         assert_ne!(id, 0);
         wait_until(|| loom_image_state(id) == 1);
         let width = 512;
@@ -759,5 +966,43 @@ pub mod tests {
             assert!(STORE.with_borrow(|s| s.items[0].prepared.len()) <= crate::budget::PREPARED_COPY_CAP);
         }
         reset();
+    }
+
+    #[test]
+    fn retire_idle_moves_unused_prepared_variants_to_retired_and_keeps_used_ones() {
+        let kept_a = dummy_image(2, 2);
+        let kept_b = dummy_image(2, 2);
+        let stale_a = dummy_image(2, 2);
+        let stale_b = dummy_image(2, 2);
+        let stale_a_ptr = Arc::as_ptr(&stale_a);
+        let stale_b_ptr = Arc::as_ptr(&stale_b);
+        let mut store = Store::default();
+        store.items.push(Media {
+            prepared: HashMap::from([
+                ((0, 255), Arc::clone(&kept_a)),
+                ((0x3390ecff, 255), Arc::clone(&kept_b)),
+                ((0, 128), stale_a),
+                ((0xff0000ff, 64), stale_b),
+            ]),
+            used: HashSet::from([(0, 255), (0x3390ecff, 255)]),
+            painted: true,
+            idle: 5,
+            ..Media::default()
+        });
+        retire_idle(&mut store);
+        let media = &store.items[0];
+        assert_eq!(media.idle, 0);
+        assert!(!media.painted);
+        assert!(media.used.is_empty());
+        assert_eq!(media.prepared.len(), 2);
+        assert!(Arc::ptr_eq(&media.prepared[&(0, 255)], &kept_a));
+        assert!(Arc::ptr_eq(&media.prepared[&(0x3390ecff, 255)], &kept_b));
+        assert_eq!(store.retired.len(), 2);
+        assert!(store.retired.iter().all(|img| Arc::strong_count(img) == 1));
+        let mut retired_ptrs: Vec<_> = store.retired.iter().map(Arc::as_ptr).collect();
+        let mut expected_ptrs = vec![stale_a_ptr, stale_b_ptr];
+        retired_ptrs.sort();
+        expected_ptrs.sort();
+        assert_eq!(retired_ptrs, expected_ptrs);
     }
 }

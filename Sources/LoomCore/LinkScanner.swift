@@ -31,6 +31,7 @@ enum LoomLinkScanner {
     private static func scan(_ units: [UInt16], _ word: Range<Int>, into found: inout [NSRange]) {
         var cursor = word.lowerBound
         var free = word.lowerBound
+        var mailNameEnd = word.lowerBound
         while cursor < word.upperBound {
             guard hostScalar(in: units, at: cursor, before: word.upperBound) != nil else {
                 cursor += 1
@@ -46,7 +47,9 @@ enum LoomLinkScanner {
                     continue
                 }
             } else if atom.upperBound < word.upperBound, units[atom.upperBound] == 58,
-                      atom.count >= 6, text(units, (atom.upperBound - 6) ..< atom.upperBound) == "mailto" {
+                      atom.count >= 6,
+                      atom.upperBound - 6 == atom.lowerBound || !isASCIIAlphanumeric(units[atom.upperBound - 7]),
+                      text(units, (atom.upperBound - 6) ..< atom.upperBound) == "mailto" {
                 link = mailtoLink(units, at: atom.upperBound, before: word.upperBound)
                 if link == nil {
                     cursor = atom.upperBound + 1
@@ -61,7 +64,15 @@ enum LoomLinkScanner {
             } else if atom.upperBound < word.upperBound, units[atom.upperBound] == 64 {
                 link = mailLink(units, at: atom.upperBound, from: free, before: word.upperBound)
             } else {
-                link = hostLink(units, atom, word)
+                var mail: Range<Int>?
+                if atom.upperBound >= mailNameEnd, atom.upperBound < word.upperBound, units[atom.upperBound] != 35 {
+                    mailNameEnd = atom.upperBound
+                    while mailNameEnd < word.upperBound, isMailUnit(units, at: mailNameEnd, from: free) { mailNameEnd += 1 }
+                    if mailNameEnd < word.upperBound, units[mailNameEnd] == 64 {
+                        mail = mailLink(units, at: mailNameEnd, from: free, before: word.upperBound)
+                    }
+                }
+                link = mail ?? hostLink(units, atom, word)
             }
             if let link {
                 found.append(NSRange(location: link.lowerBound, length: link.count))
@@ -82,8 +93,8 @@ enum LoomLinkScanner {
 
     private static func mailLink(_ units: [UInt16], at sign: Int, from limit: Int, before end: Int) -> Range<Int>? {
         var start = sign
-        while start > limit, isMailUnit(units[start - 1]) { start -= 1 }
-        while start < sign, !isHostUnit(units[start]), units[start] != 95 { start += 1 }
+        while start > limit, isMailUnit(units, at: start - 1, from: limit) { start -= 1 }
+        while start < sign, !isMailLetter(units, at: start), units[start] != 95 { start += 1 }
         guard start < sign, let domain = mailDomain(units, at: sign, before: end) else { return nil }
         return start ..< domain.upperBound
     }
@@ -91,12 +102,12 @@ enum LoomLinkScanner {
     private static func mailtoLink(_ units: [UInt16], at colon: Int, before end: Int) -> Range<Int>? {
         let start = colon + 1
         var sign = start
-        while sign < end, isMailUnit(units[sign]) {
+        while sign < end, isMailUnit(units, at: sign, from: start) {
             guard units[sign] != 35 else { return nil }
             sign += 1
         }
         guard start < sign, sign < end, units[sign] == 64,
-              isHostUnit(units[start]) || units[start] == 95 || units[start] == 37,
+              isMailLetter(units, at: start) || units[start] == 95 || units[start] == 37,
               let domain = mailDomain(units, at: sign, before: end) else { return nil }
         let asks = domain.upperBound < end && units[domain.upperBound] == 63
         return (colon - 6) ..< (asks ? tailEnd(units, from: domain.upperBound, before: end) : domain.upperBound)
@@ -142,6 +153,13 @@ enum LoomLinkScanner {
         let labels = units[domain].split(separator: 46).map { String(decoding: $0, as: UTF16.self) }
         let zone = labels[labels.count - 1]
         return zones.contains(zone) || zonesInAnyCase.contains(zone.lowercased()) || (labels.count > 2 && labels[0].lowercased() == "www")
+    }
+
+    static func hasCompleteLinkTail(_ units: [UInt16], in range: Range<Int>) -> Bool {
+        guard !units[range].contains(where: isBreak) else { return false }
+        var limit = range.upperBound
+        while limit < units.count, openingBracket(for: units[limit]) != nil { limit += 1 }
+        return tailEnd(units, from: range.lowerBound, before: limit) == range.upperBound
     }
 
     private static func tailEnd(_ units: [UInt16], from start: Int, before limit: Int) -> Int {
@@ -240,15 +258,17 @@ enum LoomLinkScanner {
         return hostScalar(in: units, at: lead, before: index + 1, afterBase: lead > start) != nil
     }
 
-    private static func isHostUnit(_ unit: UInt16) -> Bool {
-        if unit < 0x80 { return isASCIIAlphanumeric(unit) }
-        return UnicodeScalar(unit)?.properties.isAlphabetic == true
+    private static func isMailLetter(_ units: [UInt16], at index: Int, afterBase: Bool = false) -> Bool {
+        units[index] < 0x2E80 && hostScalar(in: units, at: index, before: index + 1, afterBase: afterBase) != nil
     }
 
-    private static func isMailUnit(_ unit: UInt16) -> Bool {
-        switch unit {
+    private static func isMailUnit(_ units: [UInt16], at index: Int, from start: Int) -> Bool {
+        switch units[index] {
         case 35, 37, 38, 39, 43, 45, 46, 95: return true
-        default: return unit < 0x2E80 && isHostUnit(unit)
+        case 0 ..< 0x80: return isASCIIAlphanumeric(units[index])
+        default:
+            let followsBase = index > start && isMailLetter(units, at: index - 1, afterBase: true)
+            return isMailLetter(units, at: index, afterBase: followsBase)
         }
     }
 
@@ -262,7 +282,7 @@ enum LoomLinkScanner {
     private static func isBreak(_ unit: UInt16) -> Bool {
         switch unit {
         case 0 ... 32, 34, 60, 62, 96, 0x7F ... 0xA0, 0xAB, 0xBB, 0x1680, 0x2000 ... 0x200C, 0x200E, 0x200F, 0x201C ... 0x201F, 0x2028 ... 0x202F,
-             0x2039, 0x203A, 0x205F ... 0x2064, 0x3000 ... 0x3020, 0xFE30 ... 0xFE4F, 0xFEFF ... 0xFF0F, 0xFF1A ... 0xFF20, 0xFF3B ... 0xFF40, 0xFF5B ... 0xFF65: return true
+             0x2039, 0x203A, 0x205F ... 0x2064, 0x2066 ... 0x2069, 0x3000 ... 0x3020, 0xFE30 ... 0xFE4F, 0xFEFF ... 0xFF0F, 0xFF1A ... 0xFF20, 0xFF3B ... 0xFF40, 0xFF5B ... 0xFF65: return true
         default: return false
         }
     }

@@ -1,27 +1,7 @@
-import AppKit
 import LoomCore
 
 final class WaveformLayer: LoomLayer {
-    struct Metrics: Equatable {
-        var bar: CGFloat = 2
-        var gap: CGFloat = 1
-        var minHeight: CGFloat = 2
-        var maxHeight: CGFloat = 11
-        var radius: CGFloat = 1
-        var alignsToBottom = false
-
-        init() {}
-
-        init(_ v: Value) {
-            guard case let .record(r) = v else { return }
-            if let x = r["width"]?.asDouble { bar = max(0.5, CGFloat(x)) }
-            if let x = r["gap"]?.asDouble { gap = max(0, CGFloat(x)) }
-            if let x = r["min"]?.asDouble { minHeight = max(0, CGFloat(x)) }
-            if let x = r["max"]?.asDouble { maxHeight = max(0, CGFloat(x)) }
-            if let x = r["radius"]?.asDouble { radius = max(0, CGFloat(x)) }
-            alignsToBottom = r["alignment"]?.asString == "bottom"
-        }
-    }
+    typealias Metrics = WaveformMetrics
 
     struct Drawing: Equatable {
         var peaks: [CGFloat] = []
@@ -37,10 +17,12 @@ final class WaveformLayer: LoomLayer {
     private(set) var drawing = Drawing()
     private var peaksSource: Value = .null
     private(set) var draws = 0
-    private let playedClip = CALayer()
+    private(set) var sharedDraws = 0
+    private let playedClip = LoomPlainLayer.make()
     private let playedContent = WaveformPlayedLayer()
     private var playedDirty = true
     private var paths: (outside: CGPath, inside: CGPath)?
+    private var coverage: CGImage?
 
     override func commonInit() {
         super.commonInit()
@@ -64,7 +46,7 @@ final class WaveformLayer: LoomLayer {
     }
 
     var playedWidth: CGFloat {
-        max(0, min(drawing.progress, drawing.trim.upperBound) - drawing.trim.lowerBound)
+        WaveformProgress.playedWidth(progress: drawing.progress, trim: drawing.trim)
     }
 
     override func configure(_ e: Element, theme: LoomTheme) {
@@ -78,12 +60,7 @@ final class WaveformLayer: LoomLayer {
         next.unplayed = theme.color(s.foreground, default: "accent")
         next.outside = theme.colorOrNil(s.offTint) ?? next.unplayed
         next.played = theme.colorOrNil(s.tint) ?? next.unplayed
-        let from = CGFloat(s.minValue)
-        if s.maxValue > s.minValue {
-            next.trim = from ..< CGFloat(s.maxValue)
-        } else {
-            next.trim = s.minValue == 0 && s.maxValue == 0 ? 0 ..< .greatestFiniteMagnitude : from ..< from
-        }
+        next.trim = WaveformProgress.trim(min: s.minValue, max: s.maxValue)
         next.progress = CGFloat(s.progress ?? 0)
         next.size = bounds.size
         apply(next)
@@ -105,8 +82,7 @@ final class WaveformLayer: LoomLayer {
     }
 
     private func layoutPlayed() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        LoomLayerTransaction.begin(animated: false)
         let width = playedWidth
         playedClip.isHidden = width <= 0
         if width > 0, playedDirty {
@@ -115,13 +91,20 @@ final class WaveformLayer: LoomLayer {
             playedContent.inside = currentPaths().inside
             playedContent.contentsScale = contentsScale
             playedContent.setNeedsDisplay()
+            if needsDisplay() {
+                coverage = WaveformLayer.coverage(currentPaths().inside, size: bounds.size, scale: contentsScale)
+                playedContent.coverage = coverage
+                if coverage != nil { sharedDraws += 1 }
+            }
         }
         let lo = drawing.trim.lowerBound.isFinite ? drawing.trim.lowerBound : 0
         playedClip.frame = CGRect(x: lo, y: 0, width: width, height: bounds.height)
         playedContent.frame = CGRect(x: -lo, y: 0, width: bounds.width, height: bounds.height)
         displayIfNeeded()
         if width > 0 { playedContent.displayIfNeeded() }
-        CATransaction.commit()
+        coverage = nil
+        playedContent.coverage = nil
+        LoomLayerTransaction.commit()
     }
 
     override func layoutSublayers() {
@@ -134,29 +117,41 @@ final class WaveformLayer: LoomLayer {
     }
 
     static func bars(_ d: Drawing, height: CGFloat, width: CGFloat) -> (outside: CGPath, inside: CGPath) {
-        let m = d.metrics
-        let step = m.bar + m.gap
         let outside = CGMutablePath()
         let inside = CGMutablePath()
-        guard step > 0, width > 0 else { return (outside, inside) }
-        let count = min(d.peaks.count, Int(floor((width + m.gap) / step)))
-        for i in 0 ..< max(0, count) {
-            let x = CGFloat(i) * step
-            let h = min(m.maxHeight, max(m.minHeight, d.peaks[i] * m.maxHeight))
-            let radius = min(m.radius, m.bar / 2, h / 2)
-            let y = m.alignsToBottom ? height - h : (height - h) / 2
-            let rect = CGRect(x: x, y: y, width: m.bar, height: h)
-            let path = d.trim.contains(x + m.bar / 2) ? inside : outside
-            path.addRoundedRect(in: rect, cornerWidth: radius, cornerHeight: radius)
+        for bar in WaveformBars.layout(peaks: d.peaks, metrics: d.metrics, height: height, width: width, trim: d.trim) {
+            let path = bar.inside ? inside : outside
+            path.addRoundedRect(in: bar.rect, cornerWidth: bar.radius, cornerHeight: bar.radius)
         }
         return (outside, inside)
     }
 
-    static func fill(_ ctx: CGContext, _ path: CGPath, _ color: CGColor?) {
-        guard let color, !path.isEmpty else { return }
-        ctx.setFillColor(color)
+    static func coverage(_ path: CGPath, size: CGSize, scale: CGFloat) -> CGImage? {
+        guard !path.isEmpty, let (w, h) = LoomRuntimeLimits.bitmap(width: size.width, height: size.height, scale: scale),
+              CGFloat(w) == size.width * scale, CGFloat(h) == size.height * scale,
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
+        ctx.translateBy(x: 0, y: CGFloat(h))
+        ctx.scaleBy(x: scale, y: -scale)
+        ctx.setFillColor(gray: 1, alpha: 1)
         ctx.addPath(path)
         ctx.fillPath()
+        return ctx.makeImage()
+    }
+
+    static func fill(_ ctx: CGContext, _ path: CGPath, _ color: CGColor?, coverage: CGImage? = nil, in rect: CGRect = .zero) {
+        guard let color, !path.isEmpty else { return }
+        ctx.setFillColor(color)
+        guard let coverage else {
+            ctx.addPath(path)
+            ctx.fillPath()
+            return
+        }
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: rect.height)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.clip(to: rect, mask: coverage)
+        ctx.fill(rect)
+        ctx.restoreGState()
     }
 
     private func currentPaths() -> (outside: CGPath, inside: CGPath) {
@@ -172,45 +167,6 @@ final class WaveformLayer: LoomLayer {
         orientWaveform(ctx)
         let paths = currentPaths()
         WaveformLayer.fill(ctx, paths.outside, drawing.outside)
-        WaveformLayer.fill(ctx, paths.inside, drawing.unplayed)
-    }
-}
-
-final class WaveformPlayedLayer: CALayer {
-    private(set) var draws = 0
-    var drawing = WaveformLayer.Drawing()
-    var inside: CGPath?
-
-    override init() {
-        super.init()
-        needsDisplayOnBoundsChange = true
-    }
-
-    override init(layer: Any) {
-        super.init(layer: layer)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError()
-    }
-
-    override func action(forKey event: String) -> CAAction? {
-        NSNull()
-    }
-
-    override func draw(in ctx: CGContext) {
-        draws += 1
-        guard let inside, bounds.width > 0, bounds.height > 0 else { return }
-        orientWaveform(ctx)
-        WaveformLayer.fill(ctx, inside, drawing.played)
-    }
-}
-
-private extension CALayer {
-    func orientWaveform(_ ctx: CGContext) {
-        if !contentsAreFlipped() {
-            ctx.translateBy(x: 0, y: bounds.height)
-            ctx.scaleBy(x: 1, y: -1)
-        }
+        WaveformLayer.fill(ctx, paths.inside, drawing.unplayed, coverage: coverage, in: bounds)
     }
 }

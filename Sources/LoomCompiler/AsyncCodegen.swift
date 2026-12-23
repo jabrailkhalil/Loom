@@ -1,5 +1,34 @@
 import LoomCore
 
+extension ExprAST {
+    var containsAwait: Bool {
+        switch self {
+        case .awaitCall:
+            return true
+        case .literal, .ident, .binding, .enumCase:
+            return false
+        case let .interpolation(parts), let .list(parts):
+            return parts.contains(where: \.containsAwait)
+        case let .record(fields):
+            return fields.contains { $0.1.containsAwait }
+        case let .unary(_, x):
+            return x.containsAwait
+        case let .binary(_, a, b):
+            return a.containsAwait || b.containsAwait
+        case let .ternary(c, a, b):
+            return c.containsAwait || a.containsAwait || b.containsAwait
+        case let .field(b, _, _):
+            return b.containsAwait
+        case let .index(b, i):
+            return b.containsAwait || i.containsAwait
+        case let .call(_, args, _):
+            return args.contains(where: \.containsAwait)
+        case let .lambda(_, b, _):
+            return b.containsAwait
+        }
+    }
+}
+
 extension Codegen {
     struct CPSContext {
         var nextAction: Int32 = -1
@@ -43,32 +72,7 @@ extension Codegen {
         }
     }
 
-    func containsAwait(_ e: ExprAST) -> Bool {
-        switch e {
-        case .awaitCall:
-            return true
-        case .literal, .ident, .binding, .enumCase:
-            return false
-        case let .interpolation(parts), let .list(parts):
-            return parts.contains(where: containsAwait)
-        case let .record(fields):
-            return fields.contains { containsAwait($0.1) }
-        case let .unary(_, x):
-            return containsAwait(x)
-        case let .binary(_, a, b):
-            return containsAwait(a) || containsAwait(b)
-        case let .ternary(c, a, b):
-            return containsAwait(c) || containsAwait(a) || containsAwait(b)
-        case let .field(b, _, _):
-            return containsAwait(b)
-        case let .index(b, i):
-            return containsAwait(b) || containsAwait(i)
-        case let .call(_, args, _):
-            return args.contains(where: containsAwait)
-        case let .lambda(_, b, _):
-            return containsAwait(b)
-        }
-    }
+    func containsAwait(_ e: ExprAST) -> Bool { e.containsAwait }
 
     mutating func nextTemp(_ prefix: String) -> String {
         let n = asyncTempCounter
@@ -92,6 +96,7 @@ extension Codegen {
                 default:
                     let loc = Location(line: 0, column: 0)
                     let temporary = nextTemp("operand")
+                    loweredExpressions[temporary] = operand
                     steps.append(.local(temporary, value, mutable: false, loc))
                     values.append(.ident(temporary, loc))
                 }
@@ -124,6 +129,7 @@ extension Codegen {
             let (preA, aPure) = try lowerExpr(a)
             let loc = Location(line: 0, column: 0)
             let tmp = nextTemp("sc")
+            loweredExpressions[tmp] = e
             var pre = preA
             pre.append(.local(tmp, aPure, mutable: true, loc))
             let cond: ExprAST
@@ -396,9 +402,9 @@ extension Codegen {
                 let slotIdx = scope.localCount
                 ops.append(.setLocal(index: slotIdx, expr: try exprRef(e, scope)))
                 let inner = Scope(parent: scope)
-                inner.bindLocal(name, mutable: mutable, isLet: !mutable)
+                inner.bindLocal(name, mutable: mutable, isLet: !mutable && loc.line > 0)
                 if let declaredType { inner.localTypes[name] = declaredType }
-                else if checksTypes { inner.localTypes[name] = typeOf(e, scope) }
+                else if checksTypes { inner.localTypes[name] = inferredLocalType(loweredExpressions[name] ?? e, mutable: mutable, scope) }
                 scope = inner
 
             case let .timer(kind, key, delay, binding, body, loc):
@@ -431,8 +437,8 @@ extension Codegen {
 
             case let .compound(name, op, e, loc):
                 if containsAwait(e) {
-                    let (pre, pe) = try lowerExpr(.binary(op, .ident(name, loc), e))
-                    ops += try compileLowered(pre + [.assign(name, pe, loc)], scope, tail, ctx, mutationChecked: true)
+                    let (pre, pe) = try lowerExpr(e)
+                    ops += try compileLowered(pre + [.compound(name, op, pe, loc)], scope, tail, ctx, mutationChecked: true)
                     return ops
                 }
                 if let local = scope.lookupMutable(name) {
@@ -503,7 +509,13 @@ extension Codegen {
                     ops += try compileLowered(pre + [.ifElse(pc, thenStmts, elseStmts)], scope, tail, ctx)
                     return ops
                 }
-                if !needsCPS(thenStmts) && !needsCPS(elseStmts) {
+                if let folded = try foldedBranch(cond, thenStmts, elseStmts, scope) {
+                    var branchCtx = ctx
+                    let leaves = needsCPS(folded)
+                    branchCtx.nextAction = leaves ? try compileTail(tail, scope, ctx) : -1
+                    ops += try compileCPSRaw(folded[...], Scope(parent: scope), branchCtx)
+                    if leaves { return ops }
+                } else if !needsCPS(thenStmts) && !needsCPS(elseStmts) {
                     var inlineCtx = ctx
                     inlineCtx.nextAction = -1
                     let tOps = try compileCPSRaw(thenStmts[...], Scope(parent: scope), inlineCtx)
@@ -536,11 +548,11 @@ extension Codegen {
                 let idxSlot = loopScope.localCount
                 loopScope.bindLocal(idxName, mutable: true)
                 let itemSlot = loopScope.localCount
-                loopScope.bindLocal(item, mutable: false)
+                loopScope.bindLocal(item, mutable: false, isLet: true)
                 var idxVarSlot: Int32 = -1
                 if let indexName = indexName {
                     idxVarSlot = loopScope.localCount
-                    loopScope.bindLocal(indexName, mutable: false)
+                    loopScope.bindLocal(indexName, mutable: false, isLet: true)
                 }
                 let headerIdx = try reserveAction()
                 let incExpr = try exprRef(.binary(.add, .ident(idxName, loc), .literal(.int(1))), loopScope)
@@ -570,7 +582,7 @@ extension Codegen {
                 if let errName = errName {
                     guard catchScope.localCount < Self.maxLocals else { throw error("more than \(Self.maxLocals) locals in scope", loc) }
                     catchLocal = catchScope.localCount
-                    catchScope.bindLocal(errName, mutable: false)
+                    catchScope.bindLocal(errName, mutable: false, isLet: true)
                 }
                 var catchCtx = ctx
                 catchCtx.nextAction = afterIdx
@@ -628,10 +640,13 @@ extension Codegen {
             ops.append(.setLocal(index: resultSlot, expr: try exprRef(.literal(.null), callerScope)))
         }
         guard calleeScope.localCount + Int32(af.params.count) <= Self.maxLocals else { throw error("more than \(Self.maxLocals) locals in scope", loc) }
+        let types = file.functionTypes[name]?.parameters ?? [:]
+        calleeScope.localTypes = types
         for (param, arg) in zip(af.params, args) {
+            if let type = types[param] { try requireType(arg, type, scope: callerScope, loc: loc) }
             let pSlot = calleeScope.localCount
             ops.append(.setLocal(index: pSlot, expr: try exprRef(arg, callerScope)))
-            calleeScope.bindLocal(param, mutable: false)
+            calleeScope.bindLocal(param, mutable: false, isLet: true)
         }
         var calleeCtx = ctx
         calleeCtx.mutationChecked = false

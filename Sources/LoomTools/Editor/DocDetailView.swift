@@ -444,11 +444,145 @@ final class DocDetailView: NSView {
     }
 }
 
-final class DocPopover {
-    static let width: CGFloat = 400
-    static let maxHeight: CGFloat = 340
+private extension NSPanel {
+    convenience init(editorSize: CGSize) {
+        self.init(contentRect: CGRect(origin: .zero, size: editorSize), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        isFloatingPanel = true
+        hasShadow = true
+        backgroundColor = .clear
+        isOpaque = false
+        hidesOnDeactivate = true
+    }
 
-    private let panel: NSPanel
+    func setEditorContent(_ views: NSView..., radius: CGFloat, menuStyle: Bool = false) {
+        let effect = NSVisualEffectView()
+        effect.material = menuStyle ? .menu : .popover
+        effect.state = .active
+        effect.wantsLayer = true
+        effect.layer?.cornerRadius = radius
+        effect.layer?.masksToBounds = true
+        effect.layer?.borderWidth = menuStyle ? 0.75 : 0.5
+        effect.layer?.borderColor = (menuStyle ? NSColor.loomSeparator.withAlphaComponent(0.8) : NSColor.loomSeparator).cgColor
+        for view in views { effect.addSubview(view) }
+        contentView = effect
+    }
+
+    func place(_ layout: EditorPopupLayout, size: CGSize, anchor: CGRect, parent: NSWindow) {
+        let frame = layout.frame(size: size, anchor: anchor, screen: parent.screen?.visibleFrame, parent: parent.frame)
+        hidesOnDeactivate = parent.canBecomeKey
+        setFrame(frame, display: layout != .completion)
+    }
+
+    func hideEditorPopup() {
+        guard isVisible || parent != nil else { return }
+        parent?.removeChildWindow(self)
+        orderOut(nil)
+    }
+}
+
+final class CompletionPopup: NSObject, NSTableViewDataSource, NSTableViewDelegate {
+    private let panel = NSPanel(editorSize: CGSize(width: CompletionList.widthWithDetail, height: 274))
+    private let table = NSTableView()
+    private let scroll = NSScrollView()
+    private let divider = NSView()
+    private let detailView = DocDetailView()
+    private var list = CompletionList()
+    var onAccept: ((LoomCompletionItem) -> Void)?
+
+    var items: [LoomCompletionItem] { list.items }
+    var range: NSRange { list.range }
+    var isVisible: Bool { panel.isVisible }
+    var selected: LoomCompletionItem? { list.item(at: table.selectedRow) }
+    var selectedDoc: LoomDocEntry? { selected?.doc }
+
+    override init() {
+        super.init()
+        let column = NSTableColumn(identifier: .init("item"))
+        column.width = CompletionList.listWidth - 16
+        table.addTableColumn(column)
+        table.headerView = nil
+        table.rowHeight = CompletionList.rowHeight
+        table.intercellSpacing = .zero
+        table.backgroundColor = .clear
+        if #available(macOS 11.0, *) { table.style = .plain }
+        table.dataSource = self
+        table.delegate = self
+        table.target = self
+        table.doubleAction = #selector(doubleClicked)
+        table.refusesFirstResponder = true
+
+        scroll.documentView = table
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+
+        divider.wantsLayer = true
+        divider.layer?.backgroundColor = NSColor.loomSeparator.cgColor
+
+        panel.setEditorContent(scroll, divider, detailView, radius: 10, menuStyle: true)
+    }
+
+    func show(items: [LoomCompletionItem], range: NSRange, partial: String, anchor: NSRect, parent: NSWindow) {
+        list = CompletionList(items: items, range: range, partial: partial)
+        table.reloadData()
+        panel.place(.completion, size: list.size, anchor: anchor, parent: parent)
+        let bounds = panel.contentView!.bounds
+        let width = CompletionList.listWidth
+        scroll.frame = CGRect(x: 0, y: 4, width: width, height: bounds.height - 8)
+        divider.isHidden = !list.hasDetail
+        detailView.isHidden = !list.hasDetail
+        if list.hasDetail {
+            divider.frame = CGRect(x: width, y: 0, width: 1, height: bounds.height)
+            detailView.frame = CGRect(x: width + 1, y: 0, width: bounds.width - width - 1, height: bounds.height)
+        }
+        select(0)
+        if panel.parent == nil { parent.addChildWindow(panel, ordered: .above) }
+        panel.orderFront(nil)
+    }
+
+    func hide() { panel.hideEditorPopup() }
+
+    func move(_ delta: Int) {
+        if let row = list.row(from: table.selectedRow, movingBy: delta) { select(row) }
+    }
+
+    private func select(_ row: Int) {
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        table.scrollRowToVisible(row)
+        detailView.display(selectedDoc)
+    }
+
+    @objc private func doubleClicked() {
+        if let item = selected { onAccept?(item) }
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { EmphasizedRow() }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let id = NSUserInterfaceItemIdentifier("completion")
+        let cell = (tableView.makeView(withIdentifier: id, owner: nil) as? DocEntryCell) ?? DocEntryCell(identifier: id, completion: true)
+        if let item = list.item(at: row) {
+            cell.configure(EditorEntryRow(item, partial: list.partial), color: DocBadgePalette.color(for: item.kind))
+        }
+        return cell
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        detailView.display(selectedDoc)
+    }
+}
+
+private final class EmphasizedRow: NSTableRowView {
+    override var isEmphasized: Bool {
+        get { true }
+        set {}
+    }
+}
+
+final class DocPopover {
+    private let panel = NSPanel(editorSize: CGSize(width: EditorPopupLayout.documentationWidth, height: 220))
     private let detailView = DocDetailView()
     private(set) var currentDoc: LoomDocEntry?
     private(set) var anchorRange = NSRange(location: 0, length: 0)
@@ -456,40 +590,17 @@ final class DocPopover {
     var isVisible: Bool { panel.isVisible }
 
     init() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: DocPopover.width, height: 220), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        panel.isFloatingPanel = true
-        panel.hasShadow = true
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hidesOnDeactivate = true
-        let effect = NSVisualEffectView()
-        effect.material = .popover
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 9
-        effect.layer?.masksToBounds = true
-        effect.layer?.borderWidth = 0.5
-        effect.layer?.borderColor = NSColor.loomSeparator.cgColor
         detailView.footerHint = "⌘-click or ⌥-click to jump to declaration / docs"
         detailView.autoresizingMask = [.width, .height]
-        effect.addSubview(detailView)
-        panel.contentView = effect
+        panel.setEditorContent(detailView, radius: 9)
     }
 
     func show(_ doc: LoomDocEntry, range: NSRange, anchor: NSRect, parent: NSWindow, preview: DocPreviewAttachment? = nil) {
         currentDoc = doc
         anchorRange = range
         detailView.display(doc, preview: preview)
-        let height = min(DocPopover.maxHeight, detailView.fittingHeight(forWidth: DocPopover.width))
-        var origin = NSPoint(x: anchor.minX, y: anchor.maxY + 6)
-        let boundsFrame = parent.screen?.visibleFrame ?? parent.frame.insetBy(dx: -12, dy: -12)
-        if origin.y + height > boundsFrame.maxY {
-            origin.y = anchor.minY - height - 6
-        }
-        origin.y = max(boundsFrame.minY, min(origin.y, boundsFrame.maxY - height))
-        origin.x = min(max(boundsFrame.minX, origin.x), boundsFrame.maxX - DocPopover.width)
-        panel.hidesOnDeactivate = parent.canBecomeKey
-        panel.setFrame(NSRect(origin: origin, size: NSSize(width: DocPopover.width, height: height)), display: true)
+        let height = detailView.fittingHeight(forWidth: EditorPopupLayout.documentationWidth)
+        panel.place(.documentation, size: EditorPopupLayout.documentationSize(fittingHeight: height), anchor: anchor, parent: parent)
         detailView.frame = panel.contentView!.bounds
         if panel.parent == nil { parent.addChildWindow(panel, ordered: .above) }
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion && parent.canBecomeKey && !panel.isVisible {
@@ -507,9 +618,7 @@ final class DocPopover {
 
     func hide() {
         currentDoc = nil
-        guard panel.isVisible || panel.parent != nil else { return }
-        panel.parent?.removeChildWindow(panel)
-        panel.orderOut(nil)
+        panel.hideEditorPopup()
     }
 
     func contains(screenPoint: NSPoint) -> Bool {
@@ -518,9 +627,7 @@ final class DocPopover {
 }
 
 final class SignatureHelpPopover {
-    static let maxWidth: CGFloat = 560
-
-    private let panel: NSPanel
+    private let panel = NSPanel(editorSize: CGSize(width: 400, height: 48))
     private let signatureField = NSTextField(wrappingLabelWithString: "")
     private let summaryField = NSTextField(wrappingLabelWithString: "")
     private let stack = NSStackView()
@@ -529,21 +636,6 @@ final class SignatureHelpPopover {
     var isVisible: Bool { panel.isVisible }
 
     init() {
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 400, height: 48), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
-        panel.isFloatingPanel = true
-        panel.hasShadow = true
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hidesOnDeactivate = true
-        let effect = NSVisualEffectView()
-        effect.material = .popover
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 7
-        effect.layer?.masksToBounds = true
-        effect.layer?.borderWidth = 0.5
-        effect.layer?.borderColor = NSColor.loomSeparator.cgColor
-
         signatureField.maximumNumberOfLines = 2
         summaryField.font = NSFont.systemFont(ofSize: 10.5)
         summaryField.textColor = .secondaryLabelColor
@@ -556,8 +648,7 @@ final class SignatureHelpPopover {
         stack.addArrangedSubview(signatureField)
         stack.addArrangedSubview(summaryField)
         stack.autoresizingMask = [.width, .height]
-        effect.addSubview(stack)
-        panel.contentView = effect
+        panel.setEditorContent(stack, radius: 7)
     }
 
     static func signatureLabel(_ help: LoomSignatureHelp, fontSize: CGFloat = 11.5) -> LoomCoreTextBackend.Label {
@@ -587,28 +678,15 @@ final class SignatureHelpPopover {
     func show(_ help: LoomSignatureHelp, anchor: NSRect, parent: NSWindow) {
         currentHelp = help
         Self.signatureLabel(help).apply(to: signatureField)
-        let activeParamDoc: String? = (help.activeParameter >= 0 && help.activeParameter < help.parameters.count) ? help.parameters[help.activeParameter].summary : nil
-        let sub = activeParamDoc ?? help.summary
-        summaryField.stringValue = sub
-        summaryField.isHidden = sub.isEmpty
-
-        let sigWidth = min(SignatureHelpPopover.maxWidth - 20, max(220, signatureField.attributedStringValue.size().width + 16))
-        let width = min(SignatureHelpPopover.maxWidth, max(sigWidth + 20, 280))
+        summaryField.stringValue = help.popupSummary
+        summaryField.isHidden = summaryField.stringValue.isEmpty
+        let width = EditorPopupLayout.signatureWidth(measured: signatureField.attributedStringValue.size().width)
         signatureField.preferredMaxLayoutWidth = width - 20
         summaryField.preferredMaxLayoutWidth = width - 20
         stack.frame = NSRect(x: 0, y: 0, width: width, height: 120)
         stack.layoutSubtreeIfNeeded()
-        let height = max(30, min(92, stack.fittingSize.height))
-
-        var origin = NSPoint(x: anchor.minX, y: anchor.maxY + 4)
-        let boundsFrame = parent.screen?.visibleFrame ?? parent.frame.insetBy(dx: -12, dy: -12)
-        if origin.y + height > boundsFrame.maxY {
-            origin.y = anchor.minY - height - 4
-        }
-        origin.y = max(boundsFrame.minY, min(origin.y, boundsFrame.maxY - height))
-        origin.x = min(max(boundsFrame.minX, origin.x), boundsFrame.maxX - width)
-        panel.hidesOnDeactivate = parent.canBecomeKey
-        panel.setFrame(NSRect(origin: origin, size: NSSize(width: width, height: height)), display: true)
+        let size = EditorPopupLayout.signatureSize(width: width, fittingHeight: stack.fittingSize.height)
+        panel.place(.signature, size: size, anchor: anchor, parent: parent)
         stack.frame = panel.contentView!.bounds
         if panel.parent == nil { parent.addChildWindow(panel, ordered: .above) }
         panel.orderFront(nil)
@@ -616,9 +694,7 @@ final class SignatureHelpPopover {
 
     func hide() {
         currentHelp = nil
-        guard panel.isVisible || panel.parent != nil else { return }
-        panel.parent?.removeChildWindow(panel)
-        panel.orderOut(nil)
+        panel.hideEditorPopup()
     }
 }
 
@@ -627,5 +703,475 @@ extension NSAttributedString {
         var attributes: [Key: Any] = [.font: font, .foregroundColor: color]
         if underline { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
         self.init(string: text, attributes: attributes)
+    }
+}
+
+final class LibraryBrowserView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+    private typealias Row = LibraryBrowserState.Row
+
+    var onInsert: ((LoomDocEntry, String?) -> Void)?
+    var onClose: (() -> Void)?
+
+    private let titleLabel = NSTextField(labelWithString: "Library Browser")
+    private let countLabel = NSTextField(labelWithString: "")
+    private let closeButton = NSButton(title: "×", target: nil, action: nil)
+    private let searchField = NSSearchField()
+    private let filterControl = NSSegmentedControl()
+    private let table = NSTableView()
+    private let tableScroll = NSScrollView()
+    private let detailView = DocDetailView()
+    private let insertButton = NSButton(title: "Insert", target: nil, action: nil)
+    private let detailPane = NSView()
+    private let split = NSSplitView()
+
+    private var model = LibraryBrowserState()
+    private var rows: [Row] { model.rows }
+    private var didPlaceSplit = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        build()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private var isDark: Bool { effectiveAppearance.loomIsDark }
+
+    @available(macOS 10.14, *)
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearance()
+    }
+
+    private func applyAppearance() {
+        layer?.backgroundColor = EditorDesign.sidebarBackground(dark: isDark).cgColor
+    }
+
+    private func build() {
+        wantsLayer = true
+        applyAppearance()
+
+        titleLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        countLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+        countLabel.textColor = .secondaryLabelColor
+        closeButton.bezelStyle = .inline
+        closeButton.isBordered = false
+        closeButton.font = NSFont.systemFont(ofSize: 14, weight: .medium)
+        closeButton.target = self
+        closeButton.action = #selector(closePressed)
+        closeButton.toolTip = "Hide Library Browser"
+
+        let headerBar = NSStackView(views: [titleLabel, countLabel, NSView(), closeButton])
+        headerBar.orientation = .horizontal
+        headerBar.alignment = .centerY
+        headerBar.spacing = 6
+        headerBar.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 4, right: 8)
+
+        searchField.placeholderString = "Search functions, prelude, stdlib, views, modifiers…"
+        searchField.controlSize = .small
+        searchField.delegate = self
+
+        filterControl.segmentCount = LibraryBrowserState.filterTabs.count
+        for (i, tab) in LibraryBrowserState.filterTabs.enumerated() {
+            filterControl.setLabel(tab.0, forSegment: i)
+        }
+        filterControl.selectedSegment = 0
+        filterControl.controlSize = .small
+        filterControl.segmentDistribution = .fillProportionally
+        filterControl.target = self
+        filterControl.action = #selector(filterChanged)
+
+        let col = NSTableColumn(identifier: .init("entry"))
+        col.width = 330
+        table.addTableColumn(col)
+        table.headerView = nil
+        table.intercellSpacing = .zero
+        table.backgroundColor = .clear
+        if #available(macOS 11.0, *) { table.style = .plain }
+        table.dataSource = self
+        table.delegate = self
+        table.target = self
+        table.doubleAction = #selector(insertPressed)
+
+        tableScroll.documentView = table
+        tableScroll.hasVerticalScroller = true
+        tableScroll.autohidesScrollers = true
+        tableScroll.drawsBackground = false
+        tableScroll.borderType = .noBorder
+
+        insertButton.bezelStyle = .rounded
+        insertButton.controlSize = .small
+        insertButton.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        insertButton.target = self
+        insertButton.action = #selector(insertPressed)
+        insertButton.isEnabled = false
+
+        let detailFooter = NSStackView(views: [NSView(), insertButton])
+        detailFooter.orientation = .horizontal
+        detailFooter.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        let detailSep = NSBox()
+        detailSep.boxType = .separator
+
+        for v in [detailView, detailSep, detailFooter] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            detailPane.addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            detailView.topAnchor.constraint(equalTo: detailPane.topAnchor),
+            detailView.leadingAnchor.constraint(equalTo: detailPane.leadingAnchor),
+            detailView.trailingAnchor.constraint(equalTo: detailPane.trailingAnchor),
+            detailView.bottomAnchor.constraint(equalTo: detailSep.topAnchor),
+            detailSep.leadingAnchor.constraint(equalTo: detailPane.leadingAnchor),
+            detailSep.trailingAnchor.constraint(equalTo: detailPane.trailingAnchor),
+            detailSep.bottomAnchor.constraint(equalTo: detailFooter.topAnchor),
+            detailFooter.leadingAnchor.constraint(equalTo: detailPane.leadingAnchor),
+            detailFooter.trailingAnchor.constraint(equalTo: detailPane.trailingAnchor),
+            detailFooter.bottomAnchor.constraint(equalTo: detailPane.bottomAnchor),
+            detailFooter.heightAnchor.constraint(equalToConstant: 34),
+        ])
+
+        split.isVertical = false
+        split.dividerStyle = .thin
+        split.addArrangedSubview(tableScroll)
+        split.addArrangedSubview(detailPane)
+
+        let topSep = NSBox()
+        topSep.boxType = .separator
+
+        for v in [headerBar, searchField, filterControl, topSep, split] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            headerBar.topAnchor.constraint(equalTo: topAnchor),
+            headerBar.leadingAnchor.constraint(equalTo: leadingAnchor),
+            headerBar.trailingAnchor.constraint(equalTo: trailingAnchor),
+            headerBar.heightAnchor.constraint(equalToConstant: 30),
+            searchField.topAnchor.constraint(equalTo: headerBar.bottomAnchor, constant: 2),
+            searchField.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            searchField.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            searchField.heightAnchor.constraint(equalToConstant: 22),
+            filterControl.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 6),
+            filterControl.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            filterControl.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            filterControl.heightAnchor.constraint(equalToConstant: 22),
+            topSep.topAnchor.constraint(equalTo: filterControl.bottomAnchor, constant: 6),
+            topSep.leadingAnchor.constraint(equalTo: leadingAnchor),
+            topSep.trailingAnchor.constraint(equalTo: trailingAnchor),
+            split.topAnchor.constraint(equalTo: topSep.bottomAnchor),
+            split.leadingAnchor.constraint(equalTo: leadingAnchor),
+            split.trailingAnchor.constraint(equalTo: trailingAnchor),
+            split.bottomAnchor.constraint(equalTo: bottomAnchor),
+            tableScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 140),
+            detailPane.heightAnchor.constraint(greaterThanOrEqualToConstant: 180),
+        ])
+        split.setHoldingPriority(.defaultLow, forSubviewAt: 0)
+        split.setHoldingPriority(.defaultLow + 1, forSubviewAt: 1)
+    }
+
+    override func layout() {
+        super.layout()
+        if !didPlaceSplit && split.bounds.height > 320 {
+            didPlaceSplit = true
+            split.setPosition((split.bounds.height * 0.50).rounded(), ofDividerAt: 0)
+        }
+    }
+
+    func update(source: String, data: LoomCompletionData, deferred: Bool = false) {
+        model.source = source
+        model.data = data
+        cancelSourceReload()
+        if deferred {
+            let work = DispatchWorkItem { [weak self] in self?.reload() }
+            pendingSourceReload = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        } else {
+            reload()
+        }
+    }
+
+    private var pendingSourceReload: DispatchWorkItem?
+
+    func cancelSourceReload() {
+        pendingSourceReload?.cancel()
+        pendingSourceReload = nil
+    }
+
+    private func refreshPendingSource() {
+        if pendingSourceReload != nil { reload() }
+    }
+
+    func setQuery(_ value: String) {
+        model.query = value
+        searchField.stringValue = value
+        reload()
+    }
+
+    func setFilter(_ value: LoomBrowserFilter) {
+        model.filter = value
+        if let idx = LibraryBrowserState.filterTabs.firstIndex(where: { $0.1 == value }) {
+            filterControl.selectedSegment = idx
+        }
+        reload()
+    }
+
+    @discardableResult
+    func selectEntry(named name: String, kind: LoomDocEntry.Kind? = nil) -> Bool {
+        refreshPendingSource()
+        if let row = model.findRow(named: name, kind: kind) {
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            table.scrollRowToVisible(row)
+            refreshSelection()
+            return true
+        }
+        if !model.query.isEmpty || model.filter != .all {
+            model.query = ""
+            searchField.stringValue = ""
+            model.filter = .all
+            filterControl.selectedSegment = 0
+            reload()
+            if let row = model.findRow(named: name, kind: kind) {
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                table.scrollRowToVisible(row)
+                refreshSelection()
+                return true
+            }
+        }
+        return false
+    }
+
+    var visibleEntryNames: [String] {
+        refreshPendingSource()
+        return model.visibleEntryNames
+    }
+
+    var selectedEntry: LoomDocEntry? {
+        refreshPendingSource()
+        return activeEntry
+    }
+
+    private var activeEntry: LoomDocEntry? {
+        model.selection(at: table.selectedRow)?.entry
+    }
+
+    @discardableResult
+    func insertSelected() -> Bool {
+        guard let requested = activeEntry else { return false }
+        refreshPendingSource()
+        guard let selected = model.insertion(requested: requested, selectedRow: table.selectedRow) else { return false }
+        onInsert?(selected.entry, selected.missingImport)
+        return true
+    }
+
+    private func reload(searchChanged: Bool = false) {
+        let sourcePending = pendingSourceReload != nil
+        cancelSourceReload()
+        let previousEntry = activeEntry
+        let result = model.reload(searchChanged: searchChanged, sourcePending: sourcePending, previousEntry: previousEntry)
+        if result.rowsChanged {
+            countLabel.stringValue = "\(result.total) items"
+            table.reloadData()
+        }
+        if let idx = result.selectedRow {
+            table.selectRowIndexes(IndexSet(integer: idx), byExtendingSelection: false)
+        }
+        refreshSelection()
+    }
+
+    private func refreshSelection() {
+        guard let selected = model.selection(at: table.selectedRow) else {
+            detailView.display(nil)
+            insertButton.isEnabled = false
+            insertButton.title = "Insert"
+            return
+        }
+        detailView.display(selected.entry)
+        insertButton.isEnabled = true
+        if let libName = selected.missingImport {
+            insertButton.title = "Insert + import \(libName)"
+        } else {
+            insertButton.title = "Insert"
+        }
+    }
+
+    @objc private func filterChanged() {
+        let idx = filterControl.selectedSegment
+        guard idx >= 0 && idx < LibraryBrowserState.filterTabs.count else { return }
+        model.filter = LibraryBrowserState.filterTabs[idx].1
+        reload()
+    }
+
+    @objc private func insertPressed() {
+        _ = insertSelected()
+    }
+
+    @objc private func closePressed() {
+        onClose?()
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        model.query = searchField.stringValue
+        reload(searchChanged: true)
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
+        if case .header = rows[row] { return true }
+        return false
+    }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        if case .header = rows[row] { return false }
+        return true
+    }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        if case .header = rows[row] { return 24 }
+        return 36
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        switch rows[row] {
+        case let .header(title, count, imported, libName):
+            let id = NSUserInterfaceItemIdentifier("browser.header")
+            let view = (tableView.makeView(withIdentifier: id, owner: nil) as? BrowserHeaderCell) ?? BrowserHeaderCell(identifier: id)
+            view.configure(title: title, count: count, imported: imported, isLibrary: libName != nil)
+            return view
+        case let .entry(entry, _, _):
+            let id = NSUserInterfaceItemIdentifier("browser.entry")
+            let view = (tableView.makeView(withIdentifier: id, owner: nil) as? DocEntryCell) ?? DocEntryCell(identifier: id)
+            view.configure(EditorEntryRow(entry), color: DocBadgePalette.color(for: entry.kind))
+            return view
+        }
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        refreshSelection()
+    }
+}
+
+private final class BrowserHeaderCell: NSTableCellView {
+    private let title = NSTextField(labelWithString: "")
+    private let badge = PillBadgeView()
+    private let count = NSTextField(labelWithString: "")
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        title.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        title.textColor = .secondaryLabelColor
+        count.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
+        count.textColor = .tertiaryLabelColor
+        for v in [title, badge, count] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        NSLayoutConstraint.activate([
+            title.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            title.centerYAnchor.constraint(equalTo: centerYAnchor),
+            badge.leadingAnchor.constraint(equalTo: title.trailingAnchor, constant: 6),
+            badge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            badge.heightAnchor.constraint(equalToConstant: 14),
+            count.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            count.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func configure(title text: String, count n: Int, imported: Bool, isLibrary: Bool) {
+        title.stringValue = text.uppercased()
+        count.stringValue = "\(n)"
+        if isLibrary && imported {
+            badge.configure(text: "imported", color: .systemGreen, subtle: true)
+            badge.isHidden = false
+        } else {
+            badge.isHidden = true
+        }
+    }
+}
+
+private final class DocEntryCell: NSTableCellView {
+    private let badge = PillBadgeView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let trustBadge = PillBadgeView()
+    private let summaryLabel = NSTextField(labelWithString: "")
+    private var currentRow: EditorEntryRow?
+
+    init(identifier: NSUserInterfaceItemIdentifier, completion: Bool = false) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        nameLabel.font = (LoomFont.loomMonospaced(ofSize: 11.5, weight: completion ? .regular : .medium) as NSFont)
+        nameLabel.lineBreakMode = .byTruncatingTail
+        nameLabel.usesSingleLineMode = true
+        nameLabel.maximumNumberOfLines = 1
+        summaryLabel.font = NSFont.systemFont(ofSize: completion ? 10.5 : 10)
+        summaryLabel.textColor = .secondaryLabelColor
+        summaryLabel.lineBreakMode = .byTruncatingTail
+        summaryLabel.usesSingleLineMode = true
+        summaryLabel.maximumNumberOfLines = 1
+        for v in [badge, nameLabel, trustBadge, summaryLabel] as [NSView] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(v)
+        }
+        if completion { textField = nameLabel }
+        NSLayoutConstraint.activate([
+            badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            badge.topAnchor.constraint(equalTo: topAnchor, constant: completion ? 5 : 4),
+            badge.widthAnchor.constraint(equalToConstant: 48),
+            badge.heightAnchor.constraint(equalToConstant: 15),
+            nameLabel.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: completion ? 7 : 6),
+            nameLabel.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            trustBadge.leadingAnchor.constraint(greaterThanOrEqualTo: nameLabel.trailingAnchor, constant: completion ? 6 : 4),
+            trustBadge.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            trustBadge.centerYAnchor.constraint(equalTo: badge.centerYAnchor),
+            trustBadge.heightAnchor.constraint(equalToConstant: 15),
+            summaryLabel.leadingAnchor.constraint(equalTo: nameLabel.leadingAnchor),
+            summaryLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            summaryLabel.topAnchor.constraint(equalTo: badge.bottomAnchor, constant: completion ? 3 : 2),
+        ])
+        nameLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        nameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        summaryLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { applyColors() }
+    }
+
+    func configure(_ row: EditorEntryRow, color: NSColor) {
+        currentRow = row
+        badge.configure(text: row.badge, color: color)
+        summaryLabel.stringValue = row.summary
+        if case let .name(name) = row.title { nameLabel.stringValue = name }
+        applyColors()
+    }
+
+    private func applyColors() {
+        guard let row = currentRow else { return }
+        let selected = backgroundStyle == .emphasized
+        let primary: NSColor = selected ? .white : .labelColor
+        let secondary: NSColor = selected ? NSColor.white.withAlphaComponent(0.82) : .secondaryLabelColor
+        switch row.title {
+        case .name:
+            nameLabel.textColor = primary
+        case let .completion(matched, remaining, suffix):
+            let font = LoomFont.loomMonospaced(ofSize: 11.5, weight: .regular) as NSFont
+            let bold = LoomFont.loomMonospaced(ofSize: 11.5, weight: .bold) as NSFont
+            let text = NSMutableAttributedString(run: matched, font: bold, color: primary)
+            text.append(NSAttributedString(run: remaining, font: font, color: primary))
+            text.append(NSAttributedString(run: suffix, font: font, color: secondary))
+            LoomCoreTextBackend.Label(input: text).apply(to: nameLabel)
+        }
+        summaryLabel.textColor = secondary
+        if let trust = row.trustLabel {
+            trustBadge.configure(text: trust, color: DocBadgePalette.trustColor(access: row.access, permission: row.permission), subtle: true, onSelection: selected)
+            trustBadge.isHidden = false
+        } else {
+            trustBadge.isHidden = true
+        }
     }
 }

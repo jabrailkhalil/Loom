@@ -92,6 +92,21 @@ final class RollTests: XCTestCase {
         XCTAssertNil(layer.roll, "a roll that already ended doesn't play")
     }
 
+    func testAColorChangeRebuildsAPendingRoll() throws {
+        let view = try makeView("""
+        state tint = "#ff0000"
+        VStack { Text("+12").font(size: 32).color(tint).roll(pending: true, at: 0) }
+        """)
+        let layer = try text(view)
+        let first = try XCTUnwrap(layer.roll)
+        view.runtime.set("tint", .string("#0000ff"))
+        view.updateNow()
+        let second = try XCTUnwrap(layer.roll)
+        XCTAssertFalse(second === first)
+        XCTAssertNil(first.container.superlayer)
+        XCTAssertEqual(layer.glyphs?.opacity, 0)
+    }
+
     func testTextWithoutRollTakesNoRollPath() throws {
         let view = try makeView("VStack { Text(\"12\").font(size: 20) }")
         let layer = try text(view)
@@ -164,8 +179,8 @@ final class RollTests: XCTestCase {
         for distance in distances {
             let roll = TextRoll.morph(distance, height: height)
             let counter = CounterLayer.morph(distance, height: height)
-            XCTAssertTrue(CATransform3DEqualToTransform(roll.0, counter.0))
-            XCTAssertEqual(roll.1, counter.1, accuracy: 1e-6)
+            XCTAssertTrue(CATransform3DEqualToTransform(roll.0, counter.transform))
+            XCTAssertEqual(roll.1, counter.opacity, accuracy: 1e-6)
         }
         let rest = TextRoll.morph(0, height: height)
         XCTAssertTrue(CATransform3DEqualToTransform(rest.0, CATransform3DIdentity))
@@ -182,5 +197,23 @@ final class RollTests: XCTestCase {
         XCTAssertEqual(clamped.0.m11, 0.3, accuracy: 1e-6)
         XCTAssertEqual(clamped.0.m22, 0.3, accuracy: 1e-6)
         XCTAssertEqual(clamped.1, 0, accuracy: 1e-6)
+    }
+
+    func testRollingDigitsStandWhereTheyEndInRightToLeftText() throws {
+        for text in ["57 הודעות", "הודעות 57"] {
+            let view = try makeView("VStack { Text(\"\(text)\").font(size: 32).roll(pending: true, at: 0) }")
+            let layer = try self.text(view)
+            let roll = try XCTUnwrap(layer.roll)
+            let box = try XCTUnwrap(layer.box)
+            let digits = (box.string as String).utf16.enumerated().filter { (48...57).contains($0.element) }.map(\.offset)
+            let expected = digits.map { index -> CGFloat in
+                let span = box.lines[0].visualSpans(NSRange(location: index, length: 1))[0]
+                return box.origins[0].x + (span.lowerBound + span.upperBound) / 2
+            }
+            var centres: [CGFloat] = []
+            for cell in (roll.container.sublayers ?? []).dropFirst() where !centres.contains(cell.frame.midX) { centres.append(cell.frame.midX) }
+            XCTAssertEqual(centres.count, 2, "each digit has a column of its own in \(text)")
+            for (centre, digit) in zip(centres, expected) { XCTAssertEqual(centre, digit, accuracy: 1, text) }
+        }
     }
 }

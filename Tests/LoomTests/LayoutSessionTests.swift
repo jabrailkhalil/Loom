@@ -238,6 +238,34 @@ final class LayoutSessionTests: XCTestCase {
         XCTAssertEqual(session.rowGeneration, generation)
     }
 
+    func testRowsAddedInSeparateUpdatesWhileHiddenDoNotOverlap() throws {
+        let source = """
+        state items = [3, 4, 5]
+        state shown = true
+        ScrollView { VStack(spacing: 0) {
+            VStack(spacing: 0) { List(spacing: 0) { for i in items key i { Rect().frame(height: 20) } } }.hidden(!shown)
+            Rect().frame(height: 5)
+        } }
+        """
+        let size = CGSize(width: 100, height: 300)
+        for (earlier, later) in [([2, 3, 4, 5], [1, 2, 3, 4, 5]), ([3, 4, 5, 6], [2, 3, 4, 5, 6])] {
+            let session = try makeSession(source, [:])
+            let scroll = try first(.scroll, session.layout(in: size))
+            let rows = try XCTUnwrap(session.runtime.lazyForEaches.first)
+            session.runtime.set("shown", .bool(false))
+            _ = session.layout(in: size)
+            for items in [earlier, later] {
+                session.runtime.set("items", .list(items.map { .int($0) }))
+                _ = session.layout(in: size)
+            }
+            session.runtime.set("shown", .bool(true))
+            _ = session.layout(in: size)
+            let tops = (rows.lazyRows ?? []).compactMap { $0?.layoutChildren.first?.frame.minY }
+            XCTAssertEqual(tops, [0, 20, 40, 60, 80])
+            XCTAssertEqual(scroll.contentSize.height, 105)
+        }
+    }
+
     func testRevealedItemIsBuiltInsideANewRow() throws {
         let source = """
         ScrollView { List(spacing: 0) { for r in range(40) key r {
@@ -447,6 +475,31 @@ final class LayoutSessionTests: XCTestCase {
         session.runtime.set("banner", .bool(true))
         _ = session.layout(in: size)
         XCTAssertEqual(scroll.scrollOffset.y, 0)
+    }
+
+    func testRowsStayInOrderWhenOneChangesAfterAResize() throws {
+        let row = "Text(i % 2 == 0 ? status : \"See you tomorrow and bring the slides from the long meeting please\").id(str(i))"
+        for list in ["List { for i in range(6) key i { \(row) } }",
+                     "List { Text(\"Today\"); for i in range(6) key i { \(row) } }"] {
+            for content in ["ScrollView { \(list) }.grow()", "ScrollView { VStack { \(list) } }"] {
+                let document = try LoomCompiler.compile("state status = \"online\"\nVStack(spacing: 0) { Text(status); \(content) }")
+                for (first, last) in [(240, 600), (600, 240)] {
+                    let session = LoomLayoutSession(document: document, measurer: FixedMeasurer(), visibleRowsOnly: true)
+                    _ = session.layout(in: CGSize(width: first, height: 400))
+                    _ = session.layout(in: CGSize(width: last, height: 400))
+                    for status in ["offline", "away"] {
+                        session.runtime.set("status", .string(status))
+                        let root = session.layout(in: CGSize(width: last, height: 400))
+                        var rows: [CGRect] = []
+                        root.forEachDescendant { if Int($0.style.id) != nil { rows.append($0.frame) } }
+                        XCTAssertEqual(rows.count, 6)
+                        for (above, below) in zip(rows, rows.dropFirst()) {
+                            XCTAssertEqual(below.minY, above.maxY, "\(content) from \(first) to \(last), \(status)")
+                        }
+                    }
+                }
+            }
+        }
     }
 
     func testUpdatingReleasedRowsKeepsAScrolledPosition() throws {

@@ -21,6 +21,15 @@ final class MetalGlassTests: XCTestCase {
         LoomMetalGlass.workingSpace = saved.2
     }
 
+    func testShapedGlassFallbackUsesAnIndependentGaussianBlur() throws {
+        let glass = LoomGlass()
+        glass.configure(key: LoomGlassKey(dark: false, tint: [0, 0, 0, 1], shaped: true),
+                        tint: LoomTheme.rgb(0), border: LoomTheme.rgb(0))
+        let filter = try XCTUnwrap(glass.root.backgroundFilters?.first as? CIFilter)
+        XCTAssertEqual(filter.name, "CIGaussianBlur")
+        XCTAssertEqual(filter.value(forKey: kCIInputRadiusKey) as? CGFloat, 20)
+    }
+
     private func requireGPU() throws {
         guard LoomShaders.isAvailable else { throw XCTSkip("Metal device and LoomUI shader library required") }
         guard #available(macOS 10.14, *), LoomMetalGlassPipelines.shared != nil else { throw XCTSkip("Metal glass pipelines unavailable") }
@@ -94,6 +103,87 @@ final class MetalGlassTests: XCTestCase {
         let defines = LoomMetalGlassSource.program.split(separator: "\n").filter { $0.hasPrefix("#define U_") }.map(String.init)
         let expected = MetalGlassUniforms.fields.map { "#define U_\($0.0) \($0.1)" }
         XCTAssertEqual(defines, expected)
+    }
+
+    func testSwitchingToLegacyAndThenRemovingGlassDetachesUnusedLayers() throws {
+        LoomMetalGlass.enabled = false
+        let (view, window) = try view()
+        defer { window.close() }
+        view.renderer.glassFactory = nil
+        let element = try XCTUnwrap(view.element(id: "glass"))
+        let layer = LoomLayer()
+        layer.frame = CGRect(x: 0, y: 0, width: 200, height: 150)
+        let metal = LoomMetalGlass(layer: layer)
+        metal.own.mount(on: layer)
+        let baked = CALayer()
+        layer.addSublayer(baked)
+        let surface = layer.surfaceIfNeeded()
+        surface.metalGlass = metal
+        surface.baked = baked
+        view.renderer.applyGlass(layer, element)
+        XCTAssertNil(surface.metalGlass)
+        XCTAssertNil(metal.own.output.superlayer)
+        XCTAssertNil(surface.baked)
+        XCTAssertNil(baked.superlayer)
+        let legacy = try XCTUnwrap(surface.glass)
+        XCTAssertTrue(legacy.root.superlayer === layer)
+        view.renderer.applyGlass(layer, view.runtime.root)
+        XCTAssertNil(surface.glass)
+        XCTAssertNil(legacy.root.superlayer)
+    }
+
+    func testMixedOutlineGroupMapsIntoTheCaptureAndFallsBackPerMember() throws {
+        let root = CALayer(), owner = LoomLayer(), left = LoomLayer(), right = LoomLayer()
+        root.bounds = CGRect(x: 0, y: 0, width: 520, height: 340)
+        owner.frame = root.bounds
+        root.addSublayer(owner)
+        left.frame = CGRect(x: 100, y: 110, width: 80, height: 40)
+        right.frame = CGRect(x: 210, y: 120, width: 110, height: 80)
+        owner.addSublayer(left)
+        owner.addSublayer(right)
+        let shape = LoomMetalGlass(layer: left), rounded = LoomMetalGlass(layer: right)
+        left.surfaceIfNeeded().metalGlass = shape
+        right.surfaceIfNeeded().metalGlass = rounded
+        shape.path = CGPath(ellipseIn: left.bounds, transform: nil)
+        shape.look.dark = true
+        shape.look.contentLensing = true
+        rounded.look.radius = 72
+        let group = LoomMetalGlassGroup(spacing: 48)
+        group.add(shape)
+        group.add(rounded)
+        group.mount(on: owner)
+        func plan() -> LoomMetalGlassGroup.Plan? {
+            group.plan(root: root, scale: 2, live: false, gamma: 2.2)
+        }
+        let mixed = try XCTUnwrap(plan())
+        XCTAssertEqual(mixed.root.elements.map(\.frame), [[100, 110, 220, 90]])
+        XCTAssertTrue(mixed.sdfDark)
+        XCTAssertNil(mixed.lensed)
+        let dx = -mixed.canvas.minX, dy = -mixed.canvas.minY
+        XCTAssertEqual(mixed.sdfRect, CGRect(x: 52, y: 62, width: 316, height: 186).offsetBy(dx: dx, dy: dy))
+        XCTAssertEqual(mixed.sdfGroup.count, 2)
+        XCTAssertEqual(mixed.sdfGroup.first?.path.boundingBoxOfPath, left.frame.offsetBy(dx: dx, dy: dy))
+        XCTAssertNil(mixed.sdfGroup.first?.rounded)
+        XCTAssertEqual(mixed.sdfGroup.last?.rounded?.cornerRadius, 40)
+        rounded.path = CGPath(rect: CGRect(x: 0, y: 0, width: 0.5, height: 8), transform: nil)
+        let fallback = try XCTUnwrap(plan())
+        XCTAssertTrue(fallback.sdfGroup.isEmpty)
+        XCTAssertEqual(fallback.root.elements.map(\.cornerRadius), [0, 40])
+        right.frame.size.width = 0.5
+        let tiny = try XCTUnwrap(plan())
+        XCTAssertEqual(tiny.root.elements.count, 1)
+        XCTAssertNil(tiny.sdfPath)
+        XCTAssertNil(tiny.lensed)
+        right.isHidden = true
+        let lone = try XCTUnwrap(plan())
+        XCTAssertNotNil(lone.sdfPath)
+        XCTAssertTrue(lone.sdfGroup.isEmpty)
+        XCTAssertTrue(lone.lensed?.layer === left)
+        left.isHidden = true
+        XCTAssertNil(plan())
+        left.isHidden = false
+        owner.removeFromSuperlayer()
+        XCTAssertNil(plan())
     }
 
     func testMountUnmountAndReuse() throws {
@@ -218,6 +308,27 @@ final class MetalGlassCostTests: XCTestCase {
 }
 
 final class MetalLensTests: XCTestCase {
+    func testBackdropStopsBelowTheHostAndDoesNotRetainTheLens() throws {
+        let view = LoomView(document: try LoomCompiler.compile("Rect()"), frame: CGRect(x: 0, y: 0, width: 120, height: 40))
+        let backing = try XCTUnwrap(view.layer)
+        let root = CALayer()
+        let child = CALayer()
+        root.addSublayer(child)
+        XCTAssertTrue(LoomMetalGlassLayer.captureRoot(for: child) === root)
+        backing.addSublayer(root)
+        XCTAssertTrue(LoomMetalGlassLayer.captureRoot(for: child) === root)
+        XCTAssertTrue(LoomMetalGlassLayer.captureRoot(for: root) === root)
+        weak var observed: LoomMetalLens?
+        do {
+            let lens = LoomMetalLens(in: child)
+            observed = lens
+            XCTAssertTrue(lens.output.superlayer === child)
+            XCTAssertTrue(lens.pill.superlayer === child)
+            XCTAssertTrue(observed === lens)
+        }
+        XCTAssertNil(observed)
+    }
+
     func testSegmentsLensLiftsAMetalGlassLens() throws {
         guard LoomShaders.isAvailable, #available(macOS 10.14, *), LoomMetalGlassPipelines.shared != nil else { throw XCTSkip("Metal glass pipelines unavailable") }
         let saved = (LoomMetalGlass.enabled, LoomMetalGlass.reduceTransparency, LoomSegmentsLens.enabled, LoomSelectionLens.reduceMotion)
@@ -295,7 +406,7 @@ final class MetalGlassPipelineTests: XCTestCase {
         for step in 0...1020 {
             let opacity = Double(step) / 1020
             let expected = Double(Float16(Float((opacity * 255).rounded() / 255)))
-            XCTAssertEqual(LoomMetalGlassPipelines.layerOpacity(opacity), expected, "opacity \(opacity)")
+            XCTAssertEqual(MetalGlassVibrant.layerOpacity(opacity), expected, "opacity \(opacity)")
         }
         #else
         throw XCTSkip("Float16 is not available on this architecture")
@@ -367,7 +478,7 @@ extension MetalGlassTests {
     func testSegmentsWithoutFramebufferFetchMatchTheFetchPath() throws {
         try requireGPU()
         let pipelines = try XCTUnwrap(LoomMetalGlassPipelines.shared)
-        let stripped = LoomMetalGlassPipelines.withoutFetch(LoomMetalGlassSource.program)
+        let stripped = MetalGlassFetchFree.program(LoomMetalGlassSource.program)
         XCTAssertFalse(stripped.contains("[[color(0)]]"))
         let lib = try pipelines.device.makeLibrary(source: stripped, options: nil)
         XCTAssertNil(lib.makeFunction(name: "gc_vibrant_frag"))
@@ -495,6 +606,25 @@ extension MetalGlassTests {
         let e = Int((b >> 10) & 0x1f), m = Double(b & 0x3ff)
         let v = e == 0 ? m / 1024 * pow(2, -14) : (1 + m / 1024) * pow(2, Double(e - 15))
         return b & 0x8000 != 0 ? -v : v
+    }
+
+    func testGPUIOutlineAndMetalFieldShareTheSameLocalCoordinates() throws {
+        guard #available(macOS 10.14, *) else { throw XCTSkip("Glass paths need macOS 10.14") }
+        let rect = CGRect(x: -4, y: 10, width: 32, height: 24)
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: -2, y: 12))
+        path.addLine(to: CGPoint(x: 20, y: 12))
+        path.addQuadCurve(to: CGPoint(x: 20, y: 28), control: CGPoint(x: 26, y: 18))
+        path.addCurve(to: CGPoint(x: 0, y: 28), control1: CGPoint(x: 18, y: 32), control2: CGPoint(x: 4, y: 32))
+        path.closeSubpath()
+        let outline = try XCTUnwrap(GlassProgramOutline(path, rect: rect, scale: 2))
+        XCTAssertEqual(outline.steps.first, .move([-2, 12]))
+        XCTAssertEqual(outline.localSteps.first, .move([2, 22]))
+        XCTAssertEqual(outline.localSteps, LoomMetalGlassPipelines.steps(path, rect: rect))
+        let mask = try XCTUnwrap(outline.coverage?(64, 48))
+        XCTAssertEqual(mask.count, 64 * 48)
+        XCTAssertEqual(mask[0], 0)
+        XCTAssertEqual(mask[24 * 64 + 32], 255)
     }
 
     func testPathFieldOfACircleIsItsExactDistanceClampedAtTheImageMargin() throws {
@@ -734,7 +864,7 @@ extension MetalGlassTests {
             view.renderer.drawMetalGlass(still: true)
             let group = try self.group(view)
             XCTAssertTrue(group.usesField)
-            XCTAssertEqual(maskElements(group), LoomSurfaceValues.elementCount(LoomEffects.path(path)))
+            XCTAssertEqual(maskElements(group), LoomSurfaceValues.elementCount(LoomPathData.path(path)))
         }
     }
 

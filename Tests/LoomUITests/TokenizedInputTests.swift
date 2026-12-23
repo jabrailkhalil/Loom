@@ -76,9 +76,9 @@ final class TokenizedInputTests: XCTestCase {
     func testHeightIncludesTheInputAtBothWrapBoundaries() {
         let font = NSFont.systemFont(ofSize: 14)
         for title in ["A", "A sufficiently long recipient name"] {
-            let token = LoomTokenizedView.line(title, font: font, color: nil, maxWidth: 1000).width + LoomTokenizedView.tokenChrome
-            let occupied = token + 4 * LoomTokenizedView.between.x
-            let width = min(occupied * 3 / 2, occupied + LoomTokenizedView.minInputWidth)
+            let token = LoomTokenizedView.line(title, font: font, color: nil, maxWidth: 1000).width + LoomTokenFlow.tokenChrome
+            let occupied = token + 4 * LoomTokenFlow.spacing.x
+            let width = min(occupied * 3 / 2, occupied + LoomTokenFlow.minimumInputWidth)
             XCTAssertEqual(LoomTokenizedView.height(titles: [title], width: width, font: font), 30)
             XCTAssertEqual(LoomTokenizedView.height(titles: [title], width: width - 1, font: font), 56)
         }
@@ -155,6 +155,18 @@ final class TokenizedInputTests: XCTestCase {
         XCTAssertEqual(reported, [[1, 2, 3], [1, 2]])
         v.setString("x")
         XCTAssertTrue(v.perform(command: #selector(NSResponder.insertNewline(_:))))
+    }
+
+    func testFocusIsReportedBeforeAnythingIsTyped() {
+        let (w, v) = make()
+        defer { w.close() }
+        var focus: [Bool] = []
+        v.onFocus = { focus.append($0) }
+        v.focus()
+        XCTAssertEqual(focus, [true])
+        XCTAssertTrue(v.isFocused)
+        w.makeFirstResponder(nil)
+        XCTAssertEqual(focus, [true, false])
     }
 
     func testTypingClearsTheSelectionAndHidesThePlaceholder() {

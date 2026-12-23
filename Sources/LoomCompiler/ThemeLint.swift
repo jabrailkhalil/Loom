@@ -39,6 +39,17 @@ extension Codegen {
         }
     }
 
+    mutating func reportLostInput(_ message: String, at loc: Location, scope: Scope) {
+        guard collectsWarnings else { return }
+        let importedFile = scope.module == 0 ? nil : modules?.sources[scope.module]
+        guard loc.offset < LoomCompiler.preludeBase || importedFile != nil else { return }
+        var warning = error(message, loc)
+        warning.file = importedFile
+        warning.strict = true
+        guard !warnings.contains(where: { $0.message == message && $0.line == warning.line && $0.column == warning.column && $0.file == importedFile }) else { return }
+        warnings.append(warning)
+    }
+
     static func themeLeaves(_ e: ExprAST) -> [String] {
         switch e {
         case let .enumCase(name, _): return [name]
@@ -76,8 +87,7 @@ extension Codegen {
     }
 
     static func shadeBase(_ token: String) -> String {
-        for suffix in [".darker", ".lighter"] where token.hasSuffix(suffix) { return String(token.dropLast(suffix.count)) }
-        return token
+        ColorRef.shadedToken(token)?.base ?? token
     }
 
     static func knownNames(near name: String, in known: Set<String>, kind: String) -> String {
@@ -111,7 +121,7 @@ extension Codegen {
     }
 
     static func literalColorToken(_ m: Modifier) -> String? {
-        guard case let .expr(e)? = m.args.first?.value else { return nil }
+        guard m.args.count == 1, case let .expr(e)? = m.args.first?.value else { return nil }
         switch e {
         case let .enumCase(s, _): return s
         case let .literal(.string(s)): return s

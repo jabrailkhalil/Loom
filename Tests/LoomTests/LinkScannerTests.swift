@@ -98,6 +98,38 @@ final class LinkScannerTests: XCTestCase {
         XCTAssertEqual(found.map(\.range), links.map { (text as NSString).range(of: $0) })
     }
 
+    func testTONConnectLinksTakePriorityOverDomainsInsideTheirQueries() {
+        let links = ["before.ton", "tc://?domain=Alice.ton&endpoint=localhost:8080", "tG://?domain=Bob.ToN&v=2", "after.ton"]
+        let text = "🌍 " + links.joined(separator: " ")
+        let found = detectedTextLinks(in: text).sorted { $0.range.location < $1.range.location }
+        XCTAssertEqual(found.map(\.text), links)
+        XCTAssertEqual(found.map(\.range), links.map { (text as NSString).range(of: $0) })
+    }
+
+    func testTONConnectLinksKeepTheirExistingQueryAndStandaloneDomainOrder() {
+        let cases: [(String, [String])] = [
+            ("tc://?id=a)b", ["tc://?id=a)b"]),
+            ("tc://?id=abc after.ton", ["after.ton", "tc://?id=abc"]),
+        ]
+        for (text, links) in cases {
+            let found = detectedTextLinks(in: text)
+            XCTAssertEqual(found.map(\.text), links, text)
+            XCTAssertEqual(found.map(\.range), links.map { (text as NSString).range(of: $0) }, text)
+        }
+    }
+
+    func testTONConnectLinksKeepSeparateDomainsAcrossLinkBreaks() {
+        for separator in ["，", "。", "<", "\"", "«", ")(", "]["] {
+            let text = "🌍 tc://?domain=Alice.ton\(separator)other.ton"
+            let source = text as NSString
+            let separatorRange = source.range(of: separator)
+            let domain = source.range(of: "other.ton")
+            let found = detectedTextLinks(in: text)
+            XCTAssertTrue(found.contains { $0.range == domain && $0.text == "other.ton" }, text)
+            XCTAssertFalse(found.contains { $0.range.location < separatorRange.location && $0.range.upperBound > separatorRange.upperBound }, text)
+        }
+    }
+
     func testMailAddressesAreLinked() {
         let cases: [(String, [String])] = [
             ("write to first.last+tag@mail.example.com.", ["first.last+tag@mail.example.com"]),
@@ -112,6 +144,53 @@ final class LinkScannerTests: XCTestCase {
             ("mailto:john@example.com?subject=hi.", ["mailto:john@example.com?subject=hi"]),
             ("@example.com", []),
             ("john@https://example.com", ["https://example.com"]),
+        ]
+        for (text, expected) in cases { XCTAssertEqual(scanned(text), expected, text) }
+    }
+
+    func testDecomposedMailNamesKeepTheirOriginalUTF16Ranges() {
+        let addresses = [
+            "josé@example.com", "jose\u{301}@example.com", "e\u{301}ric@example.com", "सीता@example.com",
+            "a\u{323}\u{302}.sales@example.com", "jet.li+e\u{301}@example.com",
+            "cafe\u{301}.com+news@example.com", "mailto:jose\u{301}%23tag@example.com?subject=hi",
+        ]
+        for address in addresses {
+            let prefix = "👋 ("
+            let text = prefix + address + ") @friend #news"
+            let expected = NSRange(location: prefix.utf16.count, length: address.utf16.count)
+            XCTAssertEqual(LoomLinkScanner.ranges(in: Array(text.utf16)), [expected], text)
+            #if !canImport(ObjectiveC)
+            let links = detectedTextLinks(in: text, mentions: true, hashtags: true)
+            XCTAssertEqual(links.map(\.text), [address, "@friend", "#news"], text)
+            XCTAssertEqual(links.first?.range, expected, text)
+            XCTAssertEqual(links.first.map { Array($0.text.utf16) }, Array(address.utf16), text)
+            #endif
+        }
+    }
+
+    func testMailMarksNeedABase() {
+        for prefix in ["\u{301}", "a+\u{301}\u{345}", "a\u{34F}", "a\u{FE0F}", "a#️⃣", "詳\u{301}"] {
+            XCTAssertEqual(scanned(prefix + "bob@example.com"), ["bob@example.com"], prefix)
+        }
+        XCTAssertEqual(scanned("mailto:\u{345}bob@example.com"), [])
+        XCTAssertEqual(scanned("mailto:jose\u{301}#tag@example.com"), [])
+        XCTAssertEqual(scanned("slack://jose\u{301}@example.com"), [])
+    }
+
+    func testLongMailMarkRun() {
+        let address = "jet.li+e" + String(repeating: "\u{301}", count: 64_000) + "@example.com"
+        XCTAssertEqual(LoomLinkScanner.ranges(in: Array(address.utf16)), [NSRange(location: 0, length: address.utf16.count)])
+    }
+
+    func testMailNamesThatStartLikeADomainAreLinkedWhole() {
+        let cases: [(String, [String])] = [
+            ("write to jet.li+news@example.com.", ["jet.li+news@example.com"]),
+            ("example.com%tag&co@example.org", ["example.com%tag&co@example.org"]),
+            ("詳見jet.li+news@example.com", ["jet.li+news@example.com"]),
+            ("example.com,jet.li+news@example.com", ["example.com", "jet.li+news@example.com"]),
+            ("example.com+soon", ["example.com"]),
+            ("example.com+john@example", ["example.com"]),
+            ("example.com#john@example.org", ["example.com#john@example.org"]),
         ]
         for (text, expected) in cases { XCTAssertEqual(scanned(text), expected, text) }
     }
@@ -131,6 +210,13 @@ final class LinkScannerTests: XCTestCase {
         XCTAssertEqual(scanned("mailto:john#tag@example.com?subject=hi.test"), [])
         XCTAssertEqual(scanned("MAILTO:john.com#tag@example.com https://example.com/#tag"), ["https://example.com/#tag"])
         XCTAssertEqual(scanned("mailto:#tag@example.com"), [])
+    }
+
+    func testPrefixedMailtoDoesNotMatchAsMailtoScheme() {
+        XCTAssertEqual(scanned("xmailto:john@example.com"), ["john@example.com"])
+        XCTAssertEqual(scanned("notmailto:john@example.com"), ["john@example.com"])
+        XCTAssertEqual(scanned("1mailto:john@example.com"), ["john@example.com"])
+        XCTAssertEqual(scanned("(mailto:john@example.com)"), ["mailto:john@example.com"])
     }
 
     func testInvalidMailtoKeepsAdjacentLinksOutsideItsBrackets() {
@@ -153,6 +239,15 @@ final class LinkScannerTests: XCTestCase {
         XCTAssertEqual(ranges, [(text as NSString).range(of: "https://example.com/a"), (text as NSString).range(of: "example.org")])
     }
 
+    func testBidiIsolatesSeparateAdjacentLinkRanges() {
+        let links = ["https://example.com/a", "https://example.org/b", "https://example.net/c"]
+        for opener in ["\u{2066}", "\u{2067}", "\u{2068}"] {
+            let text = "👍🏽 \(links[0])\(opener)\(links[1])\u{2069}\(links[2])"
+            let expected = links.map { (text as NSString).range(of: $0) }
+            XCTAssertEqual(LoomLinkScanner.ranges(in: Array(text.utf16)), expected, text.debugDescription)
+        }
+    }
+
     func testLinksTakePriorityOverMentionsAndHashtags() {
         XCTAssertEqual(detected("Check https://t.me/alice/#tag and @bob #swift /start and https://example.com/@carol", mentions: true, hashtags: true, commands: true).sorted(),
                        ["#swift", "/start", "@bob", "https://example.com/@carol", "https://t.me/alice/#tag"])
@@ -167,14 +262,39 @@ final class LinkScannerTests: XCTestCase {
         XCTAssertEqual(links.map(\.range), expected.map { (text as NSString).range(of: $0) })
     }
 
+    func testKeycapEmojiAreNotHashtags() {
+        XCTAssertEqual(detected("Press #️⃣ now", hashtags: true), [])
+        XCTAssertEqual(detected("Press *️⃣ or 5️⃣", hashtags: true), [])
+        XCTAssertEqual(detected("Use #tag\u{fe0f}\u{20e3} now", hashtags: true), ["#tag\u{fe0f}\u{20e3}"])
+        XCTAssertEqual(detected("Use #cafe\u{301} now", hashtags: true), ["#cafe\u{301}"])
+        XCTAssertEqual(detected("Use #葛\u{e0100}城 now", hashtags: true), ["#葛\u{e0100}城"])
+    }
+
     func testLinkRunsSplitTextAroundLinks() {
         let runs = textLinkRuns(in: "Site: https://example.com/a, mail john@example.com!")
         XCTAssertEqual(runs.map(\.text), ["Site: ", "https://example.com/a", ", mail ", "john@example.com", "!"])
         XCTAssertEqual(runs.map(\.linked), [false, true, false, true, false])
     }
 
+    func testEarlierColonsDoNotHideLinksWithoutADot() {
+        XCTAssertEqual(detected("Wallet: tc://?domain=Alice"), ["tc://?domain=Alice"])
+        #if !canImport(ObjectiveC)
+        let cases: [(String, [String])] = [
+            ("Wiki: http://localhost/x", ["http://localhost/x"]),
+            (":) tg://settings", ["tg://settings"]),
+            ("From: Anna, re: the wiki: http://localhost/x", ["http://localhost/x"]),
+            ("cc:a/b tg://settings", ["tg://settings"]),
+            ("Wiki: a/b, note: c//d", []),
+        ]
+        for (text, expected) in cases { XCTAssertEqual(detected(text), expected, text) }
+        let runs = textLinkRuns(in: "Open: tg://resolve?domain=durov")
+        XCTAssertEqual(runs.map(\.text), ["Open: ", "tg://resolve?domain=durov"])
+        XCTAssertEqual(runs.map(\.linked), [false, true])
+        #endif
+    }
+
     func testLongHostileTextScansInLinearTime() {
-        for piece in ["a.", "(", "https://a(", "a@", "://", "https://a)", "a.com/", "@a.com", "mailto:", "a&", "www.", "-"] {
+        for piece in ["a.", "(", "https://a(", "a@", "://", "https://a)", "a.com/", "@a.com", "mailto:", "a&", "a.com+", "a.com+@", "www.", "-"] {
             func seconds(_ count: Int) -> Double {
                 let units = Array(String(repeating: piece, count: count).utf16)
                 let started = ProcessInfo.processInfo.systemUptime

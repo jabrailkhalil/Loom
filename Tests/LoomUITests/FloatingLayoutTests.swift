@@ -262,6 +262,44 @@ final class FloatingLayoutTests: XCTestCase {
         XCTAssertNil(mounted)
     }
 
+    func testMorphKeepsTheOriginalContainerUntilTheNextUpdate() throws {
+        let document = try LoomCompiler.compile("""
+        state shown = true
+        state boxWidth = 80
+        ZStack(alignment: .topLeading) {
+            if shown { Rect().fill(.accent).frame(width: boxWidth, height: 40).id("modal.container") }
+        }.fillWidth().fillHeight()
+        """)
+        let chrome = LoomDocumentModal.Chrome(document: document, state: [:], context: .init(theme: .light, localize: { $0 }))
+        let modal = LoomDocumentModalView(frame: CGRect(x: 0, y: 0, width: 320, height: 240), chrome: chrome)
+        let host = modal.containerHost
+        let original = try XCTUnwrap(modal.containerElement)
+        XCTAssertTrue(host.superview === modal.loomView)
+        XCTAssertTrue(host.element === original)
+
+        modal.isMorphing = true
+        modal.set(["shown": .bool(false)])
+        XCTAssertNil(modal.containerElement)
+        XCTAssertTrue(host.superview === modal.loomView)
+        modal.set(["shown": .bool(true)])
+        let replacement = try XCTUnwrap(modal.containerElement)
+        XCTAssertFalse(replacement === original)
+        XCTAssertTrue(host.element === original)
+
+        modal.isMorphing = false
+        modal.set(["boxWidth": .int(120)])
+        XCTAssertTrue(host.element === replacement)
+        XCTAssertEqual(host.frame.width, 120)
+
+        modal.set(["shown": .bool(false)])
+        XCTAssertNil(host.superview)
+        XCTAssertTrue(modal.loomView.renderer.presentations.isEmpty)
+        modal.set(["shown": .bool(true)])
+        let restored = try XCTUnwrap(modal.containerElement)
+        XCTAssertTrue(host.superview === modal.loomView)
+        XCTAssertTrue(host.element === restored)
+    }
+
     func testPopoverExitIsIndependentOfOutsideClicks() throws {
         let source = try page(#"ZStack(alignment: .topLeading) { Rect().frame(width: 20, height: 20).id("target") }.fillWidth().fillHeight()"#)
         let window = host(source)
@@ -271,10 +309,12 @@ final class FloatingLayoutTests: XCTestCase {
             let modal = try XCTUnwrap(source.presentPopover(try page(), at: "target", size: CGSize(width: 112, height: 80),
                                                            transient: false, closeOnMouseExit: closes, animated: false))
             defer { modal.close(.noneDelayed(0)) }
-            XCTAssertEqual(modal.containerView.trackingAreas.contains { $0 === modal.style.anchor?.exitArea }, closes)
+            XCTAssertEqual(modal.containerView.trackingAreas.filter { $0.owner === modal.view }.map(\.options),
+                           closes ? [[.mouseEnteredAndExited, .inVisibleRect, .activeInKeyWindow]] : [])
             modal.view.mouseExited(with: event)
             XCTAssertEqual(modal.isClosing, closes)
             XCTAssertNil(modal.style.anchor?.exitArea)
+            XCTAssertFalse(modal.containerView.trackingAreas.contains { $0.owner === modal.view })
         }
     }
 
@@ -287,5 +327,32 @@ final class FloatingLayoutTests: XCTestCase {
         XCTAssertFalse(modal.isClosing)
         XCTAssertTrue(modal.routeKey(53))
         XCTAssertTrue(modal.isClosing)
+    }
+
+    func testAPopoverStaysAtItsAnchorWhenTheWindowIsResizedInOneStep() throws {
+        for fillsWindow in [true, false] {
+            for width in [160, 600] as [CGFloat] {
+                let source = try page("""
+                HStack { Spacer(); Rect().frame(width: 40, height: 20).id("target") }.fillWidth()
+                """)
+                let window = host(source)
+                if !fillsWindow {
+                    let root = NSView(frame: source.bounds)
+                    window.contentView = root
+                    source.autoresizingMask = [.width, .height]
+                    root.addSubview(source)
+                    source.updateNow()
+                }
+                let modal = try XCTUnwrap(source.presentPopover(try page(), at: "target", size: CGSize(width: 80, height: 40), transient: false, animated: false))
+                defer { modal.close(.noneDelayed(0)) }
+                window.setContentSize(NSSize(width: width, height: 240))
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                XCTAssertTrue(modal.isPresented, "fills the window \(fillsWindow), width \(width)")
+                XCTAssertEqual(modal.containerFrame.maxX, width, "fills the window \(fillsWindow)")
+                source.setFrameOrigin(NSPoint(x: 2000, y: 0))
+                RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+                XCTAssertFalse(modal.isPresented, "the anchor left the window")
+            }
+        }
     }
 }

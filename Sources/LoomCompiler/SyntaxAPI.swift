@@ -25,7 +25,7 @@ public enum LoomSyntax {
     public static let keywords: Set<String> = ["import", "state", "let", "var", "func", "return", "component", "shader", "if", "else", "for", "in", "key", "id", "title", "content", "true", "false", "nil", "emit", "withAnimation", "animate", "voxels", "pixels", "tilemap", "spritesheet", "type", "enum", "slot", "from", "after", "every", "debounce", "throttle", "async", "await", "try", "catch", "exclusive", "meta", "requires"]
 
     static func lexed(_ source: String) -> (tokens: [Token], comments: [(Int, Int)]) {
-        var lexer = Lexer(source)
+        var lexer = Lexer(source, skipsInvalidCharacters: true)
         var raw: [Token] = []
         var recoveredComments: [(Int, Int)] = []
         do {
@@ -146,9 +146,9 @@ public enum LoomSyntax {
         var currentColumn = 1
         while start < suffix.endIndex {
             let character = suffix[start]
-            if currentColumn == column || character == "\n" || character == "\r\n" { break }
+            if currentColumn >= column || character == "\n" || character == "\r\n" { break }
             offset += character.utf16.count
-            currentColumn += 1
+            currentColumn += Lexer.columnCharacters(character).count
             suffix.formIndex(after: &start)
         }
         guard start < suffix.endIndex, suffix[start] != "\n", suffix[start] != "\r\n" else {
@@ -171,6 +171,7 @@ public enum LoomSyntax {
         let end = utf8.endIndex
         var result: [LoomComponentInfo] = []
         var i = utf8.startIndex
+        lazy var hidden = commentAndStringRanges(source)
         while i < end {
             if utf8[i] != 0x63 {
                 i = utf8.index(after: i)
@@ -178,6 +179,11 @@ public enum LoomSyntax {
             }
             guard let afterKeyword = matchASCII(utf8, at: i, literal: componentKeyword) else {
                 i = utf8.index(after: i)
+                continue
+            }
+            let offset = i.utf16Offset(in: source)
+            if hidden.contains(where: { $0.contains(offset) }) {
+                i = afterKeyword
                 continue
             }
             let nameStart = skipWhitespace(source, from: afterKeyword)
@@ -205,6 +211,15 @@ public enum LoomSyntax {
             i = afterNameSpaces
         }
         return result
+    }
+
+    private static func commentAndStringRanges(_ source: String) -> [Range<Int>] {
+        let (tokens, comments) = lexed(source)
+        let strings = tokens.compactMap { token -> Range<Int>? in
+            guard case .string = token.kind else { return nil }
+            return token.loc.offset..<token.end
+        }
+        return strings + comments.map { $0.0..<$0.1 }
     }
 
     public static func stateSlots(_ source: String) -> [String] {

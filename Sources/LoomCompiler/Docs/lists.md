@@ -153,7 +153,7 @@ For a lazy list, `for r in rows key r.id { Row(r) }.rowHeight(r.height)` gives t
   A loop whose rows move or animate (an `offset`, `animation`, `transition`, `keyframes` or `matchedGeometry` in the row) over records without an id gets a warning; write `key item.<field>` with a field that stays the same, or `key i` to keep position keys on purpose.
 - **Bounded loops.** Outside `List` and `LazyGrid` the linter wants a compile-time bound when the collection comes from state: a literal list, `slice(items, 0, 50)` with literal numbers, or `filter`, `map` or `sortBy` over one of those;
   otherwise `This for loop builds every row at once and its collection has no compile-time bound`. A top-level `let` holding a list literal that no action assigns is bounded; one that an action changes needs the bound too.
-- **Host edits.** When a loop key reads the row position or document state, `applyListOps` resolves each key against the current context. An earlier move in the batch can change which row has a positional key.
+- **Host edits.** When a loop key reads the row position or document state, `applyListOps` resolves each key against the current context. An earlier move in the batch can change which row has a positional key. When several loops show the same list, the operations use the keys of the first one.
 - **Order.** Outside lazy lists a reorder also restacks the rows' layers, so overlapping views draw in list order.
 
 ### inline for
@@ -254,7 +254,7 @@ Before an update, every vertical scroll view picks an anchor and keeps it where 
 
 When the end of the scroll view comes within `threshold` pt (default 1500), the screen's `on loadMore(id) { … }` runs once. It runs again after the page lands: `token` changes or `loading` goes back to false. No call while `loading` or without `hasMore`; `enabled: false` turns it off.
 Lists without an `id` in the same scroll view page together: one call with the id `list` for all of them, again when any of their tokens changes. In separate scroll views each pages on its own.
-A hidden target also suppresses requests, including when a parent view is hidden. It pages only at the end. On a `ScrollView(.horizontal)`, or on an `HStack` or `List(.horizontal)` inside it, that is the trailing end; a `List`, `VStack` or `LazyGrid` follows the vertical scroll view around it. Tests call `handle("loadMore", args: ["items"])`.
+A hidden target also suppresses requests, including when a parent view is hidden. It pages only at the end. On a `ScrollView(.horizontal)`, or on an `HStack` or `List(.horizontal)` inside it, that is the trailing end; a `List`, `VStack` or `LazyGrid` follows the vertical scroll view around it, or the horizontal one when there is no vertical one. Tests call `handle("loadMore", args: ["items"])`.
 
 ### reveal
 

@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import LoomCore
 
 extension LoomView {
@@ -25,7 +25,7 @@ extension LoomView {
         max(0, e.frame.width - e.style.padding.horizontal)
     }
 
-    public func ownsHorizontalSwipe(atWindowPoint windowPoint: NSPoint, edgeZone: (CGFloat) -> CGFloat) -> Bool {
+    public func ownsHorizontalSwipe(atWindowPoint windowPoint: CGPoint, edgeZone: (CGFloat) -> CGFloat) -> Bool {
         let p = convert(windowPoint, from: nil)
         if revealSession != nil { return true }
         if hit(runtime.root, p, { $0.kind == .hscroll && !$0.style.pager && $0.contentSize.width > $0.frame.width }) != nil { return true }
@@ -35,16 +35,16 @@ extension LoomView {
         return local.x <= zone || local.x >= row.frame.width - zone
     }
 
-    public func pagerWheel(_ event: NSEvent) -> Bool {
+    public func pagerWheel(_ event: LoomInputEvent) -> Bool {
         pagerScrollWheel(event, at: convert(event.locationInWindow, from: nil))
     }
 
-    func pagerScrollWheel(_ event: NSEvent, at p: CGPoint) -> Bool {
+    func pagerScrollWheel(_ event: LoomInputEvent, at p: CGPoint) -> Bool {
         guard runtime.hasPagers else { return false }
-        if event.phase.contains(.began) || event.phase.contains(.mayBegin) { pagerTarget = pager(at: p) }
+        if event.eventPhase.contains(.began) || event.eventPhase.contains(.mayBegin) { pagerTarget = pager(at: p) }
         let target = pagerTarget
         let sign: CGFloat = target?.rightToLeft == true ? -1 : 1
-        let (consumed, step) = paging.handle(event) { delta in
+        let (consumed, step) = paging.handle(event, inverted: LoomView.isScrollInverted) { delta in
             guard let e = target else { return false }
             return canBeginPaging(e, towards: delta * sign, at: p)
         }
@@ -62,12 +62,7 @@ extension LoomView {
     }
 
     func topmostHit(at p: CGPoint, hasGuard: (Element) -> Bool) -> Bool {
-        guard var x = hit(runtime.root, p, { _ in true })?.0 else { return false }
-        while true {
-            if hasGuard(x) { return true }
-            guard let parent = x.parent else { return false }
-            x = parent
-        }
+        LoomWheelGuard.guards(hit(runtime.root, p, { _ in true })?.0, by: hasGuard)
     }
 
     private func canBeginPaging(_ e: Element, towards delta: CGFloat, at p: CGPoint) -> Bool {
@@ -75,20 +70,15 @@ extension LoomView {
         let neighbor = delta > 0 ? e.selectedPage - 1 : e.selectedPage + 1
         guard neighbor >= 0, neighbor < e.pageCount, drawnContains(e, p) else { return false }
         if let row = revealSession?.element, case let .record(options) = row.style.reveal, options["edge"] != nil { return false }
-        guard !runtime.hasBlocksPaging || !topmostHit(at: p, hasGuard: { $0.style.blocksPaging }) else { return false }
+        guard !runtime.hasBlocksPaging || !LoomWheelGuard.holdsPages(under: hit(runtime.root, p, { _ in true })?.0) else { return false }
         let blocker = hit(runtime.root, p) { x in
             (x.kind == .hscroll && !x.style.pager && x.contentSize.width > x.frame.width) || (x.style.reveal != .null && !x.style.disabled && revealEdgeBlocksPaging(x, at: p)) || x.style.onSwipe != nil
         }?.0
-        var x = blocker
-        while let y = x {
-            if y === e { return false }
-            x = y.parent
-        }
-        return true
+        return !LoomWheelGuard.guards(blocker) { $0 === e }
     }
 
     private func catchPagerSettle(_ e: Element) {
-        guard let s = e.renderObject as? ScrollLayer, s.content.animation(forKey: LoomView.revealKey) != nil, let presented = s.content.presentation() else { return }
+        guard let s = e.renderObject as? ScrollLayer, s.content.animation(forKey: LoomRevealMotion.key) != nil, let presented = s.content.presentation() else { return }
         let x = -presented.position.x
         s.cancelReveal()
         e.pagerOffset = e.rightToLeft ? x - LayoutEngine.pagerRest(e, page: e.selectedPage, width: pageWidth(e)) : CGFloat(e.selectedPage) * pageWidth(e) - x

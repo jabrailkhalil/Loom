@@ -141,8 +141,8 @@ public struct LoomFixtureExpression {
             return compute([.push(try evaluate(value)), .unary(op)])
         case let .binary(op, lhs, rhs):
             let left = try evaluate(lhs)
-            if op == .and && !left.isTruthy { return .bool(false) }
-            if op == .or && left.isTruthy { return .bool(true) }
+            if op == .and && !left.isTruthy { return left }
+            if op == .or && left.isTruthy { return left }
             if op == .coalesce && left != .null { return left }
             return compute([.push(left), .push(try evaluate(rhs)), .binary(op)])
         case let .ternary(condition, yes, no):
@@ -212,7 +212,8 @@ public struct LoomFixtureExpression {
         case .null: return "nil"
         case let .string(text): return "\"\(text)\""
         case let .list(items): return "[" + items.prefix(8).map(describe).joined(separator: ", ") + (items.count > 8 ? ", … \(items.count) items" : "") + "]"
-        case let .record(fields): return "[" + fields.sorted(by: { $0.key < $1.key }).prefix(8).map { "\($0.key): \(describe($0.value))" }.joined(separator: ", ") + "]"
+        case let .record(fields) where fields.isEmpty: return "[:]"
+        case let .record(fields): return "[" + fields.sorted(by: { $0.key < $1.key }).prefix(8).map { "\($0.key): \(describe($0.value))" }.joined(separator: ", ") + (fields.count > 8 ? ", … \(fields.count) fields" : "") + "]"
         default: return value.text
         }
     }
@@ -251,6 +252,7 @@ public struct LoomFixtureExpression {
             return "\\(" + source(part) + ")"
         }.joined() + "\""
         case let .list(values): return "[" + values.map(source).joined(separator: ", ") + "]"
+        case let .record(fields) where fields.isEmpty: return "[:]"
         case let .record(fields): return "[" + fields.map { "\"\($0.0)\": " + source($0.1) }.joined(separator: ", ") + "]"
         case let .unary(op, value): return (op == .not ? "!" : "-") + nested(value)
         case let .binary(op, lhs, rhs): return nested(lhs) + " " + symbol(op) + " " + nested(rhs)
@@ -259,7 +261,7 @@ public struct LoomFixtureExpression {
         case let .index(base, index): return nested(base) + "[" + source(index) + "]"
         case let .ident(name, _): return name
         case let .binding(name, _): return "$" + name
-        case let .call(name, args, _): return name + "(" + args.map(source).joined(separator: ", ") + ")"
+        case let .call(name, args, _): return String(name.drop { $0 == "$" }) + "(" + args.map(source).joined(separator: ", ") + ")"
         default: return "…"
         }
     }

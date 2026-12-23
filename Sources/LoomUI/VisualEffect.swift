@@ -5,6 +5,34 @@ final class LoomMaterialLayer: CALayer {
     override func action(forKey event: String) -> CAAction? { NSNull() }
 }
 
+final class LoomGroupMask: CALayer {
+    override init() {
+        super.init()
+        backgroundColor = CGColor(gray: 0, alpha: 1)
+    }
+
+    override init(layer: Any) {
+        super.init(layer: layer)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func action(forKey event: String) -> CAAction? { NSNull() }
+}
+
+final class LoomGroupBand: CALayer {
+    override func action(forKey event: String) -> CAAction? { NSNull() }
+}
+
+extension LoomRasterSpace {
+    static func holdsDeepRaster(_ layer: CALayer, depth: Int = 0) -> Bool {
+        if layer is ImageLayer, isDeep(layer.contents) { return true }
+        guard depth < maxDeepRasterDepth else { return false }
+        for s in layer.sublayers ?? [] where holdsDeepRaster(s, depth: depth + 1) { return true }
+        return false
+    }
+}
+
 struct LoomMaterialKey: Hashable {
     let material: Int
     let dark: Bool
@@ -431,3 +459,316 @@ extension LoomView {
         renderer.setWindowInactive(window.map { !($0.isKeyWindow || ($0.isMainWindow && NSApplication.shared.isActive) || !$0.canBecomeKey) } ?? false)
     }
 }
+
+enum LoomWindowActivity {
+    static func follow(_ window: LoomHostWindow?, insteadOf previous: LoomHostWindow?, for view: LoomView) {
+        if let previous = previous as? NSWindow, previous !== window { shared.detach(view, from: previous) }
+        if let window = window as? NSWindow { shared.attach(view, to: window) }
+    }
+
+    static let shared = LoomWindowActivityObserver<NSWindow, LoomView>(
+        windowOfView: { $0.window },
+        changes: [
+            NSWindow.didBecomeKeyNotification: .key,
+            NSWindow.didResignKeyNotification: .key,
+            NSWindow.didBecomeMainNotification: .main,
+            NSWindow.didResignMainNotification: .main,
+            NSApplication.didBecomeActiveNotification: .application,
+            NSApplication.didResignActiveNotification: .application,
+            NSWindow.didChangeOcclusionStateNotification: .occlusion
+        ]
+    ) { view, change in
+        switch change {
+        case .key:
+            view.windowKeyChanged()
+        case .main, .application:
+            view.syncWindowMaterials()
+        case .occlusion:
+            view.renderer.dustFrozen = view.freezesWindowParticles
+            guard LoomView.nativeEmojiPlayback || view.renderer.playsInBackgroundWindow else {
+                view.renderer.updateHostedVisibility()
+                return
+            }
+            view.refreshInlinePlayback()
+        }
+    }
+
+    static let occlusionChange = NSWindow.didChangeOcclusionStateNotification
+}
+
+extension LoomFont {
+    var hasItalicDescriptor: Bool { native.fontDescriptor.symbolicTraits.contains(.italic) }
+}
+
+extension LoomTheme {
+    static var genericRGB: CGColorSpace? { NSColorSpace.genericRGB.cgColorSpace }
+
+    public static func systemColors(dark: Bool) -> [String: CGColor] {
+        let named: [String: NSColor] = LoomThemeBackendPolicy.systemColors(
+            blue: .systemBlue, teal: .systemTeal, orange: .systemOrange, yellow: .systemYellow
+        )
+        var resolved: [String: CGColor] = [:]
+        func resolve() {
+            for (name, color) in named { resolved[name] = (color.usingColorSpace(.sRGB) ?? color).cgColor }
+        }
+        guard #available(macOS 10.14, *),
+              let appearance = NSAppearance(named: LoomThemeBackendPolicy.appearance(dark: dark, lightName: .aqua, darkName: .darkAqua)) else {
+            resolve()
+            return resolved
+        }
+        if #available(macOS 11.0, *) {
+            appearance.performAsCurrentDrawingAppearance(resolve)
+        } else {
+            let saved = NSAppearance.current
+            NSAppearance.current = appearance
+            resolve()
+            NSAppearance.current = saved
+        }
+        return resolved
+    }
+
+    static func deviceRGB(_ c: CGColor) -> CGColor? {
+        NSColor(cgColor: c)?.usingColorSpace(.deviceRGB)?.cgColor
+    }
+
+    static func brightness(_ c: CGColor, _ amount: CGFloat) -> CGColor? {
+        guard let color = NSColor(cgColor: c)?.usingColorSpace(.deviceRGB) else { return nil }
+        var hue: CGFloat = 0, saturation: CGFloat = 0, brightness: CGFloat = 0, alpha: CGFloat = 0
+        color.getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
+        return NSColor(hue: hue, saturation: saturation,
+                       brightness: LoomThemeBackendPolicy.brightness(brightness, amount: amount), alpha: alpha).cgColor
+    }
+}
+
+public extension NSView {
+    func snapshotBitmap(in region: CGRect) -> NSBitmapImageRep? {
+        guard let rep = bitmapImageRepForCachingDisplay(in: region) else { return nil }
+        cacheDisplay(in: region, to: rep)
+        return rep
+    }
+
+    func snapshot(in region: CGRect) -> NSImage? {
+        guard let rep = snapshotBitmap(in: region) else { return nil }
+        let image = NSImage(size: region.size)
+        image.addRepresentation(rep)
+        return image
+    }
+
+    func snapshotLayers() -> CGImage? {
+        guard let layer else { return nil }
+        let scale = backingScaleFactor
+        let size = CGSize(width: (bounds.width * scale).rounded() / scale, height: (bounds.height * scale).rounded() / scale)
+        return LoomRaster.image(in: CGRect(origin: .zero, size: size), scale: scale) { context in
+            displayLayersForSnapshot()
+            layer.render(in: context)
+        }
+    }
+
+    private func displayLayersForSnapshot() {
+        layer?.setNeedsDisplay()
+        layer?.displayIfNeeded()
+        subviews.forEach { $0.displayLayersForSnapshot() }
+    }
+
+    var backingScaleFactor: CGFloat {
+        window == nil ? System.backingScale : convertToBacking(CGSize(width: 1, height: 1)).width
+    }
+
+    var background: CGColor {
+        get {
+            if let view = self as? LoomBackgroundColorView {
+                return view.backgroundColor
+            }
+            return layer?.backgroundColor ?? .white
+        }
+        set {
+            if let view = self as? LoomBackgroundColorView {
+                view.backgroundColor = newValue
+            } else {
+                layer?.backgroundColor = newValue
+            }
+        }
+    }
+}
+
+enum VoiceBlobFrame {
+    static func scheduleStart(_ flush: @escaping () -> Void) {
+        if !LoomFrameCommit.inNextFrame(flush) { DispatchQueue.main.async(execute: flush) }
+    }
+}
+
+extension FireTimerLayer.Palette {
+    static func components(_ color: CGColor) -> SIMD4<Double>? {
+        guard let n = NSColor(cgColor: color)?.usingType(.componentBased), n.numberOfComponents >= 3 else { return nil }
+        return SIMD4(Double(n.redComponent), Double(n.greenComponent), Double(n.blueComponent), Double(n.alphaComponent))
+    }
+}
+
+extension StoryRingLayer {
+    var ringLayer: CALayer { layers.ring }
+}
+
+#if (DEBUG || LOOM_BENCH) && os(macOS)
+extension LoomGPUIOverlay {
+    func showUnsupportedBorder() {
+        borderColor = NSColor.magenta.cgColor
+        borderWidth = 2
+    }
+}
+
+struct GPUIMirrorLayers {
+    let model: CALayer
+    var shown: CALayer
+
+    init(_ layer: CALayer) {
+        model = layer
+        shown = layer
+    }
+
+    var filterName: String? {
+        model.compositingFilter.map { ($0 as? String) ?? ($0 as? CIFilter)?.name ?? "" }
+    }
+
+    var motionReach: LoomMotionReach {
+        LoomMotionReach((model.animationKeys() ?? []).lazy.map { LoomMotionTrack(self.model.animation(forKey: $0)) })
+    }
+}
+
+struct GPUILayerCorners {
+    let radius: CGFloat
+    let mask: CACornerMask
+    let isContinuous: Bool
+
+    init(_ layer: CALayer, radius: CGFloat) {
+        self.radius = radius
+        mask = radius > 0 ? layer.maskedCorners : CACornerMask(rawValue: 15)
+        isContinuous = radius > 0 && layer.loomContinuousCorners
+    }
+}
+
+extension GPUILayerState {
+    convenience init(_ layer: CALayer, colors: GPUIColors) {
+        self.init(layers: GPUIMirrorLayers(layer), colors: colors)
+    }
+
+    var layer: CALayer { layers.model }
+    var shown: CALayer { layers.shown }
+    var maskedCorners: CACornerMask { corners.mask }
+}
+
+extension GPUILayerGeometry {
+    init(_ layer: CALayer, isTransformLayer: Bool) {
+        self.init()
+        bounds = layer.bounds
+        anchor = layer.anchorPoint
+        position = layer.position
+        zPosition = layer.zPosition
+        isFlipped = layer.isGeometryFlipped
+        self.isTransformLayer = isTransformLayer
+        transform = LoomTransform3D(layer.transform)
+        sublayerTransform = LoomTransform3D(layer.sublayerTransform)
+        let plain = transformIsIdentity && sublayerTransformIsIdentity && !isTransformLayer
+        anchorZ = plain ? 0 : layer.anchorPointZ
+        isDoubleSided = plain || layer.isDoubleSided
+    }
+}
+
+final class GPUILayerContents {
+    let value: AnyObject
+    let image: CGImage?
+    let isSurface: Bool
+    let rect: CGRect
+    let center: CGRect
+    let gravity: LoomGravity
+    let scale: CGFloat
+    var isPrepared = false
+    var isRastered = false
+
+    var fills: Bool { gravity == .resize }
+
+    struct Surface {
+        fileprivate let value: IOSurface
+        var generation: UInt64 { UInt64(value.seed) + 1 }
+        var pixels: CGSize { CGSize(width: value.width, height: value.height) }
+    }
+
+    var surface: Surface? {
+        guard isSurface, let surface = value as? IOSurface else { return nil }
+        return Surface(value: surface)
+    }
+
+    var imageSize: CGSize? { (value as? NSImage)?.size }
+
+    init?(_ shown: CALayer, model: CALayer) {
+        guard var value = shown.contents as AnyObject? else { return nil }
+        if shown !== model, CFGetTypeID(value) != CGImage.typeID, let own = model.contents as AnyObject? { value = own }
+        self.value = value
+        if CFGetTypeID(value) == CGImage.typeID {
+            image = (value as! CGImage)
+            isSurface = false
+        } else {
+            image = nil
+            isSurface = value is IOSurface
+        }
+        rect = shown.contentsRect
+        center = shown.contentsCenter
+        gravity = LoomGravity(shown.contentsGravity)
+        scale = shown.contentsScale
+    }
+
+    func render(in context: CGContext, size: CGSize) {
+        let canvas = CALayer()
+        canvas.bounds = CGRect(origin: .zero, size: size)
+        canvas.contents = value
+        canvas.render(in: context)
+    }
+}
+
+extension CALayer {
+    var mirrorSource: String {
+        let name = String(describing: type(of: self))
+        guard name == "CALayer" || name == "LoomLayer", let parent = superlayer else { return name }
+        return name + "<" + String(describing: type(of: parent))
+    }
+}
+
+extension GPUIMirrorResources {
+    func picture(_ image: CGImage, in layer: CALayer) -> Shown? { picture(image, from: layer.mirrorSource) }
+}
+
+extension LoomMotionTrack {
+    init(_ animation: CAAnimation?) {
+        guard let animation = animation as? CAPropertyAnimation, let path = animation.keyPath, animation.valueFunction == nil else {
+            self = .unknown
+            return
+        }
+        self.init(path: path,
+                  scales: { Self.values(animation, as: NSNumber.self)?.map { CGFloat($0.doubleValue) } },
+                  points: { Self.values(animation, as: CGPoint.self) })
+    }
+
+    private static func values<T>(_ animation: CAPropertyAnimation, as type: T.Type) -> [T]? {
+        guard !animation.isAdditive, !animation.isCumulative, staysBetween(animation.timingFunction) else { return nil }
+        let values: [Any?]
+        if let frames = animation as? CAKeyframeAnimation {
+            guard frames.path == nil, frames.calculationMode == .linear || frames.calculationMode == .discrete,
+                  let all = frames.values, !all.isEmpty, frames.timingFunctions?.allSatisfy(staysBetween) ?? true else { return nil }
+            values = all
+        } else if let basic = animation as? CABasicAnimation, !(basic is CASpringAnimation), basic.byValue == nil {
+            values = [basic.fromValue, basic.toValue]
+        } else {
+            return nil
+        }
+        let typed = values.compactMap { $0 as? T }
+        return typed.count == values.count ? typed : nil
+    }
+
+    private static func staysBetween(_ function: CAMediaTimingFunction?) -> Bool {
+        guard let function else { return true }
+        var first: [Float] = [0, 0], second: [Float] = [0, 0]
+        function.getControlPoint(at: 1, values: &first)
+        function.getControlPoint(at: 2, values: &second)
+        return curveStaysBetweenItsEnds(first[1], second[1])
+    }
+}
+#endif

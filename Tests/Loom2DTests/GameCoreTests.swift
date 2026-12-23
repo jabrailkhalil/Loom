@@ -503,6 +503,24 @@ final class GameCoreTests: XCTestCase {
         XCTAssertEqual(Double(p.game.cameraShown.x), 900, accuracy: 0.6)
     }
 
+    func testSpatialAudioPositionsAreSeenThroughTheCamera() throws {
+        let (view, p) = try view("""
+        Physics(bounds: false, camera: .fixed(at: [600, 50])) {
+            Rectangle().frame(width: 10, height: 10).offset(x: 595, y: 45).body(.static).id("bell")
+            Rectangle().frame(width: 10, height: 10).offset(x: 615, y: 65).id("lamp")
+        }.frame(width: 200, height: 100)
+        """, size: CGSize(width: 200, height: 100))
+        run(p, frames: 2, hz: 60)
+        let origin = try view.absoluteFrame(XCTUnwrap(p.container)).origin
+        for (id, x, y) in [("bell", 100.0, 50.0), ("lamp", 120.0, 70.0)] {
+            let element = try XCTUnwrap(view.element(withId: id))
+            XCTAssertTrue(p.spatialContains(element), id)
+            guard let position = p.spatialPosition(of: element) else { continue }
+            XCTAssertEqual(Double(position.x), Double(origin.x) + x, accuracy: 0.6, id)
+            XCTAssertEqual(Double(position.y), Double(origin.y) + y, accuracy: 0.6, id)
+        }
+    }
+
     func testCameraFollowsAResizeWithoutMoving() throws {
         for paused in [true, false] {
             let (view, p) = try view("""
@@ -811,6 +829,22 @@ final class GameCoreTests: XCTestCase {
         XCTAssertNotNil(physics.game.tilemaps[0].chunks[19]?.layer.contents)
     }
 
+    func testChunkLayersKeepPixelArtSharpAndDoNotAnimate() throws {
+        let (_, physics) = try view("""
+        import p2d
+        \(GameCoreTests.art)
+        tilemap board(tileset: "tiles", tile: 8, legend: ["#": 0], data: "#")
+        Physics(paused: true, bounds: false) { Tilemap("board") }.frame(width: 100, height: 100)
+        """, size: CGSize(width: 100, height: 100))
+        let layer = try XCTUnwrap(physics.game.tilemaps[0].chunks[0]?.layer)
+        XCTAssertEqual(layer.magnificationFilter, .nearest)
+        XCTAssertEqual(layer.minificationFilter, .nearest)
+        XCTAssertEqual(layer.contentsGravity, .resize)
+        for key in ["contents", "position", "bounds", "onOrderIn", "onOrderOut"] {
+            XCTAssertTrue(layer.actions?[key] is NSNull, key)
+        }
+    }
+
     func testCompilerRejectsAssetValuesOutsideTheRuntimeLimits() throws {
         let art = "pixels t(palette: [\"a\": \"#ff0000\"], size: [2, 4], data: \"aa\\naa\\naa\\naa\")\n"
         func sheet(_ arguments: String) -> String {
@@ -862,6 +896,59 @@ final class GameCoreTests: XCTestCase {
             XCTAssertLessThanOrEqual(p.game.tilemaps[0].chunks.values.filter { $0.layer.contents != nil }.count, 48)
         }
         XCTAssertGreaterThan(p.game.tilemaps[0].chunks.count, 0)
+    }
+
+    func testTilemapCollidersFollowAChangedPhysicsScale() throws {
+        let (v, p) = try view(GameCoreTests.art + """
+
+        import p2d
+        state unit = 50.0
+        tilemap floor(tileset: "tiles", tile: 16, legend: ["#": 0], collision: ["#": .solid], data: \"\"\"
+        ..........
+        ..........
+        ..........
+        ..........
+        ##########
+        \"\"\")
+        Physics(gravity: [0, 900], bounds: false, scale: unit) {
+            Tilemap("floor")
+            Rect().frame(width: 16, height: 16).offset(x: 40, y: 8).body(.dynamic).id("box")
+        }.frame(width: 160, height: 80)
+        """, size: CGSize(width: 160, height: 80))
+        v.runtime.set("unit", .double(100))
+        v.updateNow()
+        run(p, frames: 180, hz: 60)
+        XCTAssertEqual(Double(position(p, "box").y), 56, accuracy: 2)
+    }
+
+    func testTilemapCollidesMustNameItsLayers() {
+        func source(_ collides: String) -> String {
+            GameCoreTests.art + """
+
+            tilemap floor(tileset: "tiles", tile: 8, legend: ["#": 0], layers: ["back": "#", "ground": "#"], collides: \(collides))
+            import p2d
+            Physics { Tilemap("floor") }
+            """
+        }
+        XCTAssertNoThrow(try LoomCompiler.compile(source("[\"ground\"]")))
+        for wrong in ["\"ground\"", "[\"grund\"]", "[1]"] {
+            XCTAssertThrowsError(try LoomCompiler.compile(source(wrong)), wrong)
+        }
+    }
+
+    func testSpriteEventsOutsideTheClipAreRejected() {
+        func source(_ position: String) -> String {
+            GameCoreTests.art + """
+
+            spritesheet runner(image: "heroArt", frame: 8, clips: ["run": ["frames": [0, 1], "events": ["\(position)": "step"]]])
+            import p2d
+            Physics { Sprite("runner") }
+            """
+        }
+        XCTAssertNoThrow(try LoomCompiler.compile(source("1")))
+        for wrong in ["2", "-1"] {
+            XCTAssertThrowsError(try LoomCompiler.compile(source(wrong)), wrong)
+        }
     }
 }
 

@@ -209,13 +209,13 @@ final class RichSpanTests: XCTestCase {
             let box = TextBox(key: source.key, width: source.width, lines: order.map { source.lines[$0] },
                               origins: Array(source.origins.prefix(order.count)), size: source.size)
             box.backgrounds = [
-                (NSRange(location: 6, length: 4), red, 10, 4, true, false, 0, false),
-                (NSRange(location: 0, length: 6), blue, 10, 4, false, false, 0, false),
-                (NSRange(location: 2, length: 12), red, 10, 4, false, false, 2, false),
-                (NSRange(location: 17, length: 5), blue, 10, 4, false, false, 0, false),
-                (NSRange(location: 22, length: 3), red, 10, 4, false, false, 0, false),
-                (NSRange(location: 6, length: 0), red, 10, 4, false, false, 0, false),
-                (NSRange(location: 6, length: 16), blue, 10, 4, false, true, 0, false)
+                LoomSpanBackground(.badge, range: NSRange(location: 6, length: 4), color: red, padding: 0, ascent: 10, descent: 4),
+                LoomSpanBackground(.plain, range: NSRange(location: 0, length: 6), color: blue, padding: 0, ascent: 10, descent: 4),
+                LoomSpanBackground(.plain, range: NSRange(location: 2, length: 12), color: red, padding: 2, ascent: 10, descent: 4),
+                LoomSpanBackground(.plain, range: NSRange(location: 17, length: 5), color: blue, padding: 0, ascent: 10, descent: 4),
+                LoomSpanBackground(.plain, range: NSRange(location: 22, length: 3), color: red, padding: 0, ascent: 10, descent: 4),
+                LoomSpanBackground(.plain, range: NSRange(location: 6, length: 0), color: red, padding: 0, ascent: 10, descent: 4),
+                LoomSpanBackground(.block, range: NSRange(location: 6, length: 16), color: blue, padding: 0, ascent: 10, descent: 4)
             ]
             try assertBackgroundPixels(box, context: "\(order)")
         }
@@ -298,7 +298,7 @@ final class RichSpanTests: XCTestCase {
         let badge = try XCTUnwrap(t[0].textLayout as? TextBox)
         XCTAssertEqual(badge.backgrounds.count, 1)
         XCTAssertEqual(badge.backgrounds.first?.range, NSRange(location: 9, length: 7))
-        XCTAssertEqual(badge.backgrounds.first?.badge, true)
+        XCTAssertEqual(badge.backgrounds.first?.shape, .badge)
         XCTAssertEqual(t[0].frame.width, t[1].frame.width, "a badge does not kern the run")
         XCTAssertGreaterThan(t[2].frame.width, t[1].frame.width, "a background pads the run")
         _ = window
@@ -474,7 +474,7 @@ final class RichSpanTests: XCTestCase {
         XCTAssertLessThan(balancedSpread, plainSpread)
         let ranges = balanced.lines.map { CTLineGetStringRange($0).length }
         XCTAssertEqual(ranges.reduce(0, +), (text as NSString).length)
-        XCTAssertEqual(TextSystem.balancedWidth(LoomTypesetter.Breaker(LoomTypesetter.Text("one line", font: NSFont.systemFont(ofSize: 13)).typesetter, length: 8), width: 300), 300)
+        XCTAssertEqual(LoomTypesetter.Breaker(LoomTypesetter.Text("one line", font: NSFont.systemFont(ofSize: 13)).typesetter, length: 8).balancedWidth(300), 300)
         XCTAssertEqual((t[2].textLayout as? TextBox)?.string, "short")
         XCTAssertEqual((t[3].textLayout as? TextBox)?.lines.count, 1)
         _ = window
@@ -674,5 +674,50 @@ final class RichSpanTests: XCTestCase {
             XCTAssertEqual(color.greenComponent, CGFloat(0xAA) / 255, accuracy: 0.01)
             XCTAssertEqual(color.blueComponent, CGFloat(0x33) / 255, accuracy: 0.01)
         }
+    }
+
+    func testABackgroundKeepsTheEmojiAtItsEdgesWhole() throws {
+        for emoji in ["😀", "🇩🇪", "👨‍👩‍👧"] {
+            let (view, window) = try render("""
+            VStack(alignment: .leading) {
+                Text(spans: [["text": "a "], ["text": "b \(emoji)", "background": "accent@0.2"], ["text": " c"]])
+                Text(spans: [["text": "a "], ["text": "b \(emoji)"], ["text": " c"]])
+                Text(spans: [["text": "a \(emoji)"], ["text": "b", "background": "accent@0.2"], ["text": " c"]])
+                Text(spans: [["text": "a \(emoji)"], ["text": "b"], ["text": " c"]])
+            }
+            """)
+            let boxes = texts(view).compactMap { $0.textLayout as? TextBox }
+            XCTAssertEqual(boxes.count, 4)
+            for (highlighted, plain) in [(boxes[0], boxes[1]), (boxes[2], boxes[3])] {
+                XCTAssertEqual(CTLineGetGlyphCount(highlighted.lines[0]), CTLineGetGlyphCount(plain.lines[0]), emoji)
+                XCTAssertEqual(CTLineGetTypographicBounds(highlighted.lines[0], nil, nil, nil),
+                               CTLineGetTypographicBounds(plain.lines[0], nil, nil, nil) + 8, accuracy: 0.01, "4 pt on each side of the run with \(emoji)")
+            }
+            _ = window
+        }
+    }
+
+    func testAnUnderlineCoversAWordThatRunsAgainstItsParagraph() throws {
+        let (view, window) = try render("""
+        VStack(alignment: .leading) {
+            Text(spans: [["text": "abc "], ["text": "שלום", "underline": true], ["text": " def"]]).font(size: 20)
+            Text(spans: [["text": "שלום "], ["text": "word", "underline": true], ["text": " עולם"]]).font(size: 20)
+        }
+        """)
+        for element in texts(view) {
+            let box = try XCTUnwrap(element.textLayout as? TextBox)
+            let word = try XCTUnwrap(box.lines[0].visualSpans(NSRange(location: box.string.length == 12 ? 4 : 5, length: 4)).first)
+            let width = Int(ceil(box.size.width)), height = Int(ceil(box.size.height))
+            let bitmap = try XCTUnwrap(LoomBitmap(width: width, height: height, space: CGColorSpaceCreateDeviceRGB()))
+            bitmap.context.translateBy(x: 0, y: CGFloat(height))
+            bitmap.context.scaleBy(x: 1, y: -1)
+            box.draw(in: bitmap.context, color: CGColor(gray: 0, alpha: 1), height: CGFloat(height))
+            let image = try XCTUnwrap(bitmap.makeImage())
+            let data = try XCTUnwrap(image.dataProvider?.data as Data?)
+            let row = Int(box.origins[0].y) + 1
+            let covered = (0..<width).filter { data[row * image.bytesPerRow + $0 * 4 + 3] > 200 }.count
+            XCTAssertEqual(CGFloat(covered), word.upperBound - word.lowerBound, accuracy: 2, box.string as String)
+        }
+        _ = window
     }
 }

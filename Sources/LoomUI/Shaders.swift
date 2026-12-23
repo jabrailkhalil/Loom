@@ -1,11 +1,11 @@
-import AppKit
-import IOSurface
-import Metal
-import QuartzCore
+import Foundation
 import LoomCore
+import LoomCoreAnimationCA
 
 public final class LoomShaders {
-    static var live = 0
+    static var live = 0 {
+        didSet { LoomFrameCommit.shaderContentsChanged = live > 0 ? contentsChanged : nil }
+    }
     private static var refreshScheduled = false
     public static var ignoresVisibility = false
     public static var allowsDocumentPrograms = true
@@ -375,7 +375,7 @@ public final class LoomShaders {
     }
 }
 
-final class LoomShaderSet {
+final class LoomShaderSet: LoomManualTicks {
     private struct Entry {
         weak var state: LoomShaderState?
     }
@@ -396,6 +396,10 @@ final class LoomShaderSet {
     }
 
     var isEmpty: Bool { all.isEmpty }
+
+    func tick() {
+        for state in all where state.animated { state.tick() }
+    }
 }
 
 final class LoomShaderMetalLayer: CAMetalLayer {
@@ -623,8 +627,9 @@ final class LoomShaderState {
         guard manualClock !== clock else { return }
         manualClock = clock
         manualStart = clock.frameTarget
-        if clock.manualShaders == nil { clock.manualShaders = LoomShaderSet() }
-        clock.manualShaders?.add(self)
+        let shaders = clock.manualTicks as? LoomShaderSet ?? LoomShaderSet()
+        clock.manualTicks = shaders
+        shaders.add(self)
         if animated { LoomShaderTicker.shared.remove(self) }
     }
     #endif
@@ -1410,20 +1415,6 @@ final class LoomShaderState {
     }
 
     private var rendererSpace: CGColorSpace?
-
-    var displaySpace: CGColorSpace {
-        let w = window
-        return w?.colorSpace?.cgColorSpace ?? (w?.screen ?? NSScreen.main)?.colorSpace?.cgColorSpace ?? LoomRasterSpace.sRGB
-    }
-
-    var window: NSWindow? {
-        var l: CALayer? = owner
-        while let x = l {
-            if let v = x.delegate as? NSView { return v.window }
-            l = x.superlayer
-        }
-        return nil
-    }
 }
 
 enum LoomLayerRedirects {
@@ -1479,6 +1470,20 @@ enum LoomLayerRedirects {
         bases[ObjectIdentifier(sub)] = cls
         shadedAny = true
         return sub
+    }
+}
+
+extension LoomSoftwarePasses {
+    static func capture(_ layer: CALayer, width: Int, height: Int, scale: CGFloat) -> CGImage? {
+        guard width > 0, height > 0, width <= maxPixels / height,
+              let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                  space: LoomRasterSpace.sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.translateBy(x: 0, y: CGFloat(height))
+        ctx.scaleBy(x: scale, y: -scale)
+        let origin = layer.bounds.origin
+        ctx.translateBy(x: -origin.x, y: -origin.y)
+        layer.render(in: ctx)
+        return ctx.makeImage()
     }
 }
 
@@ -1597,8 +1602,9 @@ final class LoomShaderTicker: NSObject {
     static let shared = LoomShaderTicker()
     private let states = LoomShaderSet()
     private var timer: Timer?
-    private var link: AnyObject?
-    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var link: LoomDisplayLink?
+    private var observers: [NSObjectProtocol] = []
+    private var displayMonitor: LoomEventMonitor?
 
     func add(_ s: LoomShaderState) {
         states.add(s)
@@ -1617,7 +1623,7 @@ final class LoomShaderTicker: NSObject {
     var isRunning: Bool { timer != nil || link != nil }
 
     private var systemPaused: Bool {
-        ProcessInfo.processInfo.loomLowPowerMode || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        ProcessInfo.processInfo.loomLowPowerMode || LoomMotionPreferences.reduceMotion
     }
 
     private func eligible(_ s: LoomShaderState) -> Bool {
@@ -1629,11 +1635,8 @@ final class LoomShaderTicker: NSObject {
 
     func wake() {
         guard !isRunning, states.all.contains(where: eligible) else { return }
-        if #available(macOS 14.0, *), let screen = NSScreen.main {
-            let l = screen.displayLink(target: self, selector: #selector(step))
-            l.add(to: .main, forMode: .common)
-            link = l
-        } else {
+        link = LoomPlatformScreens.main?.makeDisplayLink { [weak self] _ in self?.step() }
+        if link == nil {
             let t = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in self?.step() }
             RunLoop.main.add(t, forMode: .common)
             timer = t
@@ -1643,11 +1646,11 @@ final class LoomShaderTicker: NSObject {
     private func stop() {
         timer?.invalidate()
         timer = nil
-        if #available(macOS 14.0, *), let l = link as? CADisplayLink { l.invalidate() }
+        link?.invalidate()
         link = nil
     }
 
-    @objc private func step() {
+    private func step() {
         var any = false
         autoreleasepool {
             CATransaction.begin()
@@ -1670,17 +1673,18 @@ final class LoomShaderTicker: NSObject {
         guard observers.isEmpty else { return }
         let wakeUp: (Notification) -> Void = { [weak self] _ in self?.wake() }
         let center = NotificationCenter.default
-        observers.append((center, center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main, using: wakeUp)))
+        observers.append(center.addObserver(forName: LoomWindowActivity.occlusionChange, object: nil, queue: .main, using: wakeUp))
         if #available(macOS 12.0, *) {
-            observers.append((center, center.addObserver(forName: NSNotification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main, using: wakeUp)))
+            observers.append(center.addObserver(forName: NSNotification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main, using: wakeUp))
         }
-        let ws = NSWorkspace.shared.notificationCenter
-        observers.append((ws, ws.addObserver(forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main, using: wakeUp)))
+        displayMonitor = LoomView.input.onAccessibilityChange { [weak self] in self?.wake() }
     }
 
     private func unobserve() {
-        for (center, o) in observers { center.removeObserver(o) }
+        for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
+        displayMonitor?.cancel()
+        displayMonitor = nil
     }
 }
 

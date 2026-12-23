@@ -1,4 +1,3 @@
-import AppKit
 import AVFoundation
 import LoomCore
 
@@ -8,27 +7,12 @@ final class LoomGradientLayer: CAGradientLayer {
     override func action(forKey event: String) -> CAAction? { NSNull() }
 }
 
-final class LoomPathLayer: CAShapeLayer {
+class LoomShapeLayer: CAShapeLayer {
+    final var animatesPath = false
     override func action(forKey event: String) -> CAAction? { NSNull() }
 }
 
-struct LoomPathOutline: Equatable {
-    let widths: [CGFloat]
-    let cap: CGLineCap
-    let join: CGLineJoin
-
-    func path(around path: CGPath) -> CGPath {
-        let combined = CGMutablePath()
-        for width in widths { combined.addPath(path.copy(strokingWithWidth: width, lineCap: cap, lineJoin: join, miterLimit: 10)) }
-        return combined
-    }
-}
-
-final class LoomPathMask: CAShapeLayer {
-    var data = ""
-    var outline: LoomPathOutline?
-    override func action(forKey event: String) -> CAAction? { NSNull() }
-}
+final class LoomPathLayer: LoomShapeLayer {}
 
 final class LoomSlicedImageMask: CALayer {
     private(set) var previousOwnerFlip: Bool?
@@ -75,85 +59,9 @@ final class LoomSlicedImageMask: CALayer {
     }
 }
 
-final class LoomBoxFillLayer: CAShapeLayer {
-    override func action(forKey event: String) -> CAAction? { NSNull() }
-}
+final class LoomBoxFillLayer: LoomShapeLayer {}
 
-final class LoomBorderLayer: CAShapeLayer {
-    override func action(forKey event: String) -> CAAction? { NSNull() }
-}
-
-struct LoomCornerRadii: Hashable {
-    var topLeading: CGFloat = 0, topTrailing: CGFloat = 0, bottomLeading: CGFloat = 0, bottomTrailing: CGFloat = 0
-    var continuous = false
-    var drawn = false
-    var masked = false
-    var clampsToBounds = true
-
-    init(_ options: LoomImageOptions) {
-        topLeading = options.topLeft
-        topTrailing = options.topRight
-        bottomLeading = options.bottomLeft
-        bottomTrailing = options.bottomRight
-    }
-
-    init?(_ v: Value, fallback: CGFloat) {
-        guard case let .record(r) = v else { return nil }
-        continuous = r["curve"]?.text == "continuous"
-        drawn = r["curve"]?.text == "drawn"
-        masked = r["curve"]?.text == "path"
-        clampsToBounds = r["clamp"] != .bool(false)
-        let all = LoomEffects.number(r["all"]) ?? fallback
-        topLeading = max(0, LoomEffects.number(r["topLeading"]) ?? all)
-        topTrailing = max(0, LoomEffects.number(r["topTrailing"]) ?? all)
-        bottomLeading = max(0, LoomEffects.number(r["bottomLeading"]) ?? all)
-        bottomTrailing = max(0, LoomEffects.number(r["bottomTrailing"]) ?? all)
-    }
-
-    static let all: CACornerMask = [.layerMinXMinYCorner, .layerMaxXMinYCorner, .layerMinXMaxYCorner, .layerMaxXMaxYCorner]
-
-    var uniform: CGFloat? {
-        var value: CGFloat = 0
-        for r in [topLeading, topTrailing, bottomLeading, bottomTrailing] where r > 0 {
-            if value > 0 && r != value { return nil }
-            value = r
-        }
-        return value
-    }
-
-    var maskedCorners: CACornerMask {
-        var m: CACornerMask = []
-        if topLeading > 0 { m.insert(.layerMinXMinYCorner) }
-        if topTrailing > 0 { m.insert(.layerMaxXMinYCorner) }
-        if bottomLeading > 0 { m.insert(.layerMinXMaxYCorner) }
-        if bottomTrailing > 0 { m.insert(.layerMaxXMaxYCorner) }
-        return m
-    }
-
-    func path(_ rect: CGRect, inset d: CGFloat = 0) -> CGPath {
-        let r = rect.insetBy(dx: d, dy: d)
-        let limit = min(r.width, r.height) / 2
-        func c(_ v: CGFloat) -> CGFloat { masked ? max(0, v - d) : max(0, min(v - d, limit)) }
-        var tl = c(topLeading), tr = c(topTrailing), bl = c(bottomLeading), br = c(bottomTrailing)
-        if masked {
-            func fit(_ side: CGFloat, _ a: CGFloat, _ b: CGFloat) -> CGFloat { a + b > side ? max(0, side) / (a + b) : 1 }
-            let k = min(fit(r.width, tl, tr), fit(r.width, bl, br), fit(r.height, tl, bl), fit(r.height, tr, br))
-            tl *= k; tr *= k; bl *= k; br *= k
-        }
-        let p = CGMutablePath()
-        p.move(to: CGPoint(x: r.minX + tl, y: r.minY))
-        p.addLine(to: CGPoint(x: r.maxX - tr, y: r.minY))
-        if tr > 0 { p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.minY), tangent2End: CGPoint(x: r.maxX, y: r.minY + tr), radius: tr) }
-        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - br))
-        if br > 0 { p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.maxY), tangent2End: CGPoint(x: r.maxX - br, y: r.maxY), radius: br) }
-        p.addLine(to: CGPoint(x: r.minX + bl, y: r.maxY))
-        if bl > 0 { p.addArc(tangent1End: CGPoint(x: r.minX, y: r.maxY), tangent2End: CGPoint(x: r.minX, y: r.maxY - bl), radius: bl) }
-        p.addLine(to: CGPoint(x: r.minX, y: r.minY + tl))
-        if tl > 0 { p.addArc(tangent1End: CGPoint(x: r.minX, y: r.minY), tangent2End: CGPoint(x: r.minX + tl, y: r.minY), radius: tl) }
-        p.closeSubpath()
-        return p
-    }
-}
+final class LoomBorderLayer: LoomShapeLayer {}
 
 struct LoomDrawnBox: Hashable {
     static let cache = LoomImageCache<LoomDrawnBox>(byteLimit: 2 << 20, countLimit: 256)
@@ -210,7 +118,7 @@ public enum LoomEffects {
         return layer
     }
 
-    public static func vectorPath(_ data: StaticString) -> CGPath? { path(data.description) }
+    public static func vectorPath(_ data: StaticString) -> CGPath? { LoomPathData.path(data.description) }
 
     static func number(_ v: Value?) -> CGFloat? { v?.asDouble.map { CGFloat($0) } }
 
@@ -220,18 +128,7 @@ public enum LoomEffects {
     }
 
     static func rotation3D(_ v: Value) -> CATransform3D? {
-        let angle = number(field(v, "value") ?? field(v, "angle") ?? v) ?? 0
-        guard angle != 0 else { return nil }
-        let axis = (field(v, "axis")?.text ?? "y").lowercased()
-        let perspective = number(field(v, "perspective")) ?? 500
-        var t = CATransform3DIdentity
-        if perspective > 0 { t.m34 = -1 / perspective }
-        let r = angle * .pi / 180
-        switch axis {
-        case "x": return CATransform3DRotate(t, r, 1, 0, 0)
-        case "z": return CATransform3DRotate(t, r, 0, 0, 1)
-        default: return CATransform3DRotate(t, r, 0, 1, 0)
-        }
+        LoomRotation3D(v).map { CATransform3D($0.transform) }
     }
 
     static func unitPoint(_ v: Value?) -> CGPoint? {
@@ -252,8 +149,8 @@ public enum LoomEffects {
     }
 
     static func fit(_ box: CGRect, in bounds: CGRect) -> CGAffineTransform {
-        guard box.width > 0, box.height > 0, bounds.width > 0, bounds.height > 0 else { return .identity }
-        let k = min(bounds.width / box.width, bounds.height / box.height)
+        guard box.width > 0 || box.height > 0, bounds.width > 0, bounds.height > 0 else { return .identity }
+        let k = min(box.width > 0 ? bounds.width / box.width : .infinity, box.height > 0 ? bounds.height / box.height : .infinity)
         return CGAffineTransform(translationX: (bounds.width - box.width * k) / 2, y: (bounds.height - box.height * k) / 2).scaledBy(x: k, y: k).translatedBy(x: -box.minX, y: -box.minY)
     }
 
@@ -263,11 +160,6 @@ public enum LoomEffects {
         return (CGPoint(x: 0.5 - dx, y: 0.5 - dy), CGPoint(x: 0.5 + dx, y: 0.5 + dy))
     }
 
-    private static let parsedPathsLock = NSLock()
-    private static var parsedPaths: [String: CGPath] = [:]
-    static let parsedPathsLimit = 64
-    static let parsedPathMaxBytes = 4096
-
     static func outline(_ r: LoomRecord) -> LoomPathOutline? {
         guard let value = r["outline"], value != .null else { return nil }
         var widths: [CGFloat] = []
@@ -276,247 +168,6 @@ public enum LoomEffects {
         guard !widths.isEmpty else { return nil }
         let cap = LoomSurfaceValues.lineCap(r["cap"]?.asString ?? ""), join = LoomSurfaceValues.lineJoin(r["join"]?.asString ?? "")
         return LoomPathOutline(widths: Array(widths.prefix(8)), cap: cap == .round ? .round : cap == .square ? .square : .butt, join: join == .round ? .round : join == .bevel ? .bevel : .miter)
-    }
-
-    static func path(_ data: String) -> CGPath? {
-        guard data.utf8.count <= parsedPathMaxBytes else { return parsePath(data) }
-        parsedPathsLock.lock()
-        let cached = parsedPaths[data]
-        parsedPathsLock.unlock()
-        if let cached { return cached }
-        guard let parsed = parsePath(data)?.copy() else { return nil }
-        parsedPathsLock.lock()
-        if parsedPaths.count >= parsedPathsLimit { parsedPaths.removeAll(keepingCapacity: true) }
-        parsedPaths[data] = parsed
-        parsedPathsLock.unlock()
-        return parsed
-    }
-
-    static func parsePath(_ data: String) -> CGPath? {
-        guard data.utf8.count <= 64 << 10 else { return nil }
-        var scanner = SVGPathScanner(Array(data.utf8))
-        let path = CGMutablePath()
-        var command: UInt8 = 0
-        var point = CGPoint.zero
-        var start = CGPoint.zero
-        var cubicControl: CGPoint?
-        var quadControl: CGPoint?
-        var closed = false
-        while scanner.skipSeparators() {
-            if let letter = scanner.command() {
-                command = letter
-            } else if command == 0 || command == UInt8(ascii: "Z") || command == UInt8(ascii: "z") {
-                return nil
-            }
-            let relative = command >= UInt8(ascii: "a")
-            let kind = relative ? command - 32 : command
-            func pair() -> CGPoint? {
-                guard let x = scanner.number(), let y = scanner.number() else { return nil }
-                return relative ? CGPoint(x: point.x + x, y: point.y + y) : CGPoint(x: x, y: y)
-            }
-            if kind == UInt8(ascii: "M") {
-                guard let p = pair() else { return nil }
-                path.move(to: p)
-                point = p
-                start = p
-                closed = false
-                cubicControl = nil
-                quadControl = nil
-                command = relative ? UInt8(ascii: "l") : UInt8(ascii: "L")
-                continue
-            }
-            if kind == UInt8(ascii: "Z") {
-                guard !path.isEmpty else { return nil }
-                path.closeSubpath()
-                point = start
-                closed = true
-                cubicControl = nil
-                quadControl = nil
-                continue
-            }
-            guard !path.isEmpty else { return nil }
-            if closed {
-                path.move(to: point)
-                closed = false
-            }
-            var nextCubic: CGPoint?
-            var nextQuad: CGPoint?
-            switch kind {
-            case UInt8(ascii: "L"):
-                guard let p = pair() else { return nil }
-                path.addLine(to: p)
-                point = p
-            case UInt8(ascii: "H"):
-                guard let x = scanner.number() else { return nil }
-                point = CGPoint(x: relative ? point.x + x : x, y: point.y)
-                path.addLine(to: point)
-            case UInt8(ascii: "V"):
-                guard let y = scanner.number() else { return nil }
-                point = CGPoint(x: point.x, y: relative ? point.y + y : y)
-                path.addLine(to: point)
-            case UInt8(ascii: "C"):
-                guard let c1 = pair(), let c2 = pair(), let p = pair() else { return nil }
-                path.addCurve(to: p, control1: c1, control2: c2)
-                point = p
-                nextCubic = c2
-            case UInt8(ascii: "S"):
-                let c1 = cubicControl.map { CGPoint(x: 2 * point.x - $0.x, y: 2 * point.y - $0.y) } ?? point
-                guard let c2 = pair(), let p = pair() else { return nil }
-                path.addCurve(to: p, control1: c1, control2: c2)
-                point = p
-                nextCubic = c2
-            case UInt8(ascii: "Q"):
-                guard let c = pair(), let p = pair() else { return nil }
-                path.addQuadCurve(to: p, control: c)
-                point = p
-                nextQuad = c
-            case UInt8(ascii: "T"):
-                let c = quadControl.map { CGPoint(x: 2 * point.x - $0.x, y: 2 * point.y - $0.y) } ?? point
-                guard let p = pair() else { return nil }
-                path.addQuadCurve(to: p, control: c)
-                point = p
-                nextQuad = c
-            case UInt8(ascii: "A"):
-                guard let rx = scanner.number(), let ry = scanner.number(), let rotation = scanner.number(),
-                      let large = scanner.flag(), let sweep = scanner.flag(), let p = pair() else { return nil }
-                addArc(to: path, from: point, radii: CGSize(width: rx, height: ry), rotation: rotation, large: large, sweep: sweep, end: p)
-                point = p
-            default:
-                return nil
-            }
-            cubicControl = nextCubic
-            quadControl = nextQuad
-        }
-        return path.isEmpty ? nil : path
-    }
-
-    static func addArc(to path: CGMutablePath, from p0: CGPoint, radii: CGSize, rotation: CGFloat, large: Bool, sweep: Bool, end p1: CGPoint) {
-        guard p0 != p1 else { return }
-        var rx = abs(radii.width), ry = abs(radii.height)
-        guard rx > 0, ry > 0 else {
-            path.addLine(to: p1)
-            return
-        }
-        let phi = rotation * .pi / 180
-        let cosPhi = cos(phi), sinPhi = sin(phi)
-        let dx = (p0.x - p1.x) / 2, dy = (p0.y - p1.y) / 2
-        let x1 = cosPhi * dx + sinPhi * dy
-        let y1 = -sinPhi * dx + cosPhi * dy
-        let lambda = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry)
-        if lambda > 1 {
-            let k = lambda.squareRoot()
-            rx *= k
-            ry *= k
-        }
-        let numerator = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1
-        let denominator = rx * rx * y1 * y1 + ry * ry * x1 * x1
-        var coefficient = denominator > 0 ? max(0, numerator / denominator).squareRoot() : 0
-        if large == sweep { coefficient = -coefficient }
-        let cx1 = coefficient * rx * y1 / ry
-        let cy1 = -coefficient * ry * x1 / rx
-        let cx = cosPhi * cx1 - sinPhi * cy1 + (p0.x + p1.x) / 2
-        let cy = sinPhi * cx1 + cosPhi * cy1 + (p0.y + p1.y) / 2
-        func angle(_ ux: CGFloat, _ uy: CGFloat, _ vx: CGFloat, _ vy: CGFloat) -> CGFloat {
-            atan2(ux * vy - uy * vx, ux * vx + uy * vy)
-        }
-        let ux = (x1 - cx1) / rx, uy = (y1 - cy1) / ry
-        let vx = (-x1 - cx1) / rx, vy = (-y1 - cy1) / ry
-        let theta = angle(1, 0, ux, uy)
-        var delta = angle(ux, uy, vx, vy)
-        if !sweep, delta > 0 { delta -= 2 * .pi }
-        if sweep, delta < 0 { delta += 2 * .pi }
-        let segments = max(1, Int((abs(delta) / (.pi / 2)).rounded(.up)))
-        let step = delta / CGFloat(segments)
-        let t = 4 / 3 * tan(step / 4)
-        func map(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-            CGPoint(x: cx + rx * cosPhi * x - ry * sinPhi * y, y: cy + rx * sinPhi * x + ry * cosPhi * y)
-        }
-        for index in 0..<segments {
-            let a1 = theta + CGFloat(index) * step
-            let a2 = a1 + step
-            let c1 = map(cos(a1) - t * sin(a1), sin(a1) + t * cos(a1))
-            let c2 = map(cos(a2) + t * sin(a2), sin(a2) - t * cos(a2))
-            let to = index == segments - 1 ? p1 : map(cos(a2), sin(a2))
-            path.addCurve(to: to, control1: c1, control2: c2)
-        }
-    }
-}
-
-struct SVGPathScanner {
-    private let bytes: [UInt8]
-    private var index = 0
-
-    init(_ bytes: [UInt8]) {
-        self.bytes = bytes
-    }
-
-    private static func isSeparator(_ c: UInt8) -> Bool {
-        c == UInt8(ascii: " ") || c == UInt8(ascii: ",") || c == UInt8(ascii: "\n") || c == UInt8(ascii: "\t") || c == UInt8(ascii: "\r") || c == 0x0C
-    }
-
-    private static func isDigit(_ c: UInt8) -> Bool {
-        c >= UInt8(ascii: "0") && c <= UInt8(ascii: "9")
-    }
-
-    private static let commands = Set("MmLlHhVvCcSsQqTtAaZz".utf8)
-
-    mutating func skipSeparators() -> Bool {
-        while index < bytes.count, Self.isSeparator(bytes[index]) { index += 1 }
-        return index < bytes.count
-    }
-
-    mutating func command() -> UInt8? {
-        guard index < bytes.count, Self.commands.contains(bytes[index]) else { return nil }
-        index += 1
-        return bytes[index - 1]
-    }
-
-    mutating func flag() -> Bool? {
-        _ = skipSeparators()
-        guard index < bytes.count else { return nil }
-        switch bytes[index] {
-        case UInt8(ascii: "0"):
-            index += 1
-            return false
-        case UInt8(ascii: "1"):
-            index += 1
-            return true
-        default:
-            return nil
-        }
-    }
-
-    mutating func number() -> CGFloat? {
-        _ = skipSeparators()
-        let begin = index
-        if index < bytes.count, bytes[index] == UInt8(ascii: "-") || bytes[index] == UInt8(ascii: "+") { index += 1 }
-        var digits = 0
-        while index < bytes.count, Self.isDigit(bytes[index]) {
-            index += 1
-            digits += 1
-        }
-        if index < bytes.count, bytes[index] == UInt8(ascii: ".") {
-            index += 1
-            while index < bytes.count, Self.isDigit(bytes[index]) {
-                index += 1
-                digits += 1
-            }
-        }
-        guard digits > 0 else {
-            index = begin
-            return nil
-        }
-        if index < bytes.count, bytes[index] == UInt8(ascii: "e") || bytes[index] == UInt8(ascii: "E") {
-            var exponent = index + 1
-            if exponent < bytes.count, bytes[exponent] == UInt8(ascii: "-") || bytes[exponent] == UInt8(ascii: "+") { exponent += 1 }
-            if exponent < bytes.count, Self.isDigit(bytes[exponent]) {
-                index = exponent
-                while index < bytes.count, Self.isDigit(bytes[index]) { index += 1 }
-            }
-        }
-        guard let text = String(bytes: bytes[begin..<index], encoding: .ascii), let value = Double(text),
-              value.isFinite, abs(value) <= 1e9 else { return nil }
-        return CGFloat(value)
     }
 }
 
@@ -576,7 +227,7 @@ extension Renderer {
             l.shadowOpacity = Float(LoomEffects.number(LoomEffects.field(v, "opacity")) ?? 0.18)
             l.shadowRadius = radius
             l.shadowOffset = CGSize(width: LoomEffects.number(LoomEffects.field(v, "x")) ?? 0, height: LoomEffects.number(LoomEffects.field(v, "y")) ?? radius / 3)
-            l.shadowPath = s.pathData.isEmpty && LoomEffects.field(v, "path") != .bool(false) ? shadowPath(l, e, s) : nil
+            setShadowPath(l, s.pathData.isEmpty && LoomEffects.field(v, "path") != .bool(false) ? shadowPath(l, e, s) : nil)
             l.masksToBounds = false
         }
         applyBlur(l, s)
@@ -587,9 +238,39 @@ extension Renderer {
         if let band = fx.band { finishShimmer(l, s, band) }
     }
 
+    func setShadowPath(_ l: LoomLayer, _ path: CGPath?, from given: CGPath? = nil) {
+        let hadShadow = l.castsShadow, animates = l.animatesShadowPath
+        l.castsShadow = true
+        guard shapeCurve != nil || animates else {
+            l.shadowPath = path
+            return
+        }
+        let old = l.shadowPath
+        guard given != nil || !hadShadow || old != path else { return }
+        let start = given ?? (hadShadow ? (animates ? l.displayed.shadowPath : old) : Renderer.outline(of: l.displayed))
+        l.animatesShadowPath = false
+        if let shapeCurve, let start = start.map(Renderer.roundable), let end = path.map(Renderer.roundable), start != end, LoomSurfaceValues.elementCount(start) == LoomSurfaceValues.elementCount(end) {
+            l.add(shapeCurve.animation(keyPath: "shadowPath", from: start, to: end), forKey: "shadowPath")
+            l.animatesShadowPath = true
+        } else {
+            l.removeAnimation(forKey: "shadowPath")
+        }
+        l.shadowPath = path
+    }
+
+    static func outline(of l: CALayer) -> CGPath {
+        CGPath(roundedRect: l.bounds, cornerWidth: min(l.cornerRadius, l.bounds.width / 2), cornerHeight: min(l.cornerRadius, l.bounds.height / 2), transform: nil)
+    }
+
+    static func roundable(_ path: CGPath) -> CGPath {
+        guard LoomSurfaceValues.elementCount(path) == 5 else { return path }
+        let box = path.boundingBoxOfPath, corner = min(0.01, box.width / 2, box.height / 2)
+        return CGPath(roundedRect: box, cornerWidth: corner, cornerHeight: corner, transform: nil)
+    }
+
     func shadowPath(_ l: LoomLayer, _ e: Element, _ s: ElementStyle) -> CGPath {
         if e.kind != .circle, s.pathData.isEmpty, let radii = LoomCornerRadii(s.corners, fallback: s.cornerRadius) { return radii.path(l.bounds) }
-        return CGPath(roundedRect: l.bounds, cornerWidth: min(l.cornerRadius, l.bounds.width / 2), cornerHeight: min(l.cornerRadius, l.bounds.height / 2), transform: nil)
+        return Renderer.outline(of: l)
     }
 
     func repaintDrawnBox(_ l: LoomLayer, _ s: ElementStyle) {
@@ -618,10 +299,15 @@ extension Renderer {
         let fill = fx.fill
         let border = fx.border
         guard s.hasBoxShape, e.kind != .circle, s.pathData.isEmpty else {
-            fill?.removeFromSuperlayer()
-            border?.removeFromSuperlayer()
+            endShape(l, fill)
             l.setMaskedCorners(LoomCornerRadii.all)
             l.setCornerCurve(continuous: false)
+            if e.kind == .circle, s.hasBoxShape, s.borderSides == .null {
+                applyBoxBorder(l, s, border, width: s.borderWidth, radii: nil, needsPath: false)
+            } else if let border {
+                l.removeAnimation(forKey: "borderWidth")
+                border.removeFromSuperlayer()
+            }
             return
         }
         let radii = LoomCornerRadii(s.corners, fallback: s.cornerRadius)
@@ -668,24 +354,32 @@ extension Renderer {
             l.setMaskedCorners(LoomCornerRadii.all)
             l.setCornerCurve(continuous: false)
         }
-        if let r = shape, let bg = l.backgroundColor ?? (s.gradient == .null ? theme.colorOrNil(s.background) : nil) {
-            let f = fill ?? LoomBoxFillLayer()
-            if fill == nil {
-                l.insertSublayer(f, at: 0)
-                l.hasEffectSublayers = true
+        if let r = shape {
+            let bg = l.backgroundColor ?? (s.gradient == .null ? theme.colorOrNil(s.background) : nil)
+            if fill != nil || bg != nil {
+                let f = fill ?? LoomBoxFillLayer()
+                if fill == nil {
+                    l.insertSublayer(f, at: 0)
+                    l.hasEffectSublayers = true
+                    if shapeCurve != nil { f.path = outline(r, shownBy: l) }
+                    if l.tintCurve != nil { f.fillColor = l.displayed.backgroundColor }
+                }
+                f.frame = l.bounds
+                setPath(f, r.path(l.bounds))
+                animateTint(f, "fillColor", from: \.fillColor, to: bg, of: l)
+                f.fillColor = bg
+                l.backgroundColor = nil
+                if fill == nil { l.removeAnimation(forKey: "backgroundColor") }
             }
-            f.frame = l.bounds
-            f.path = r.path(l.bounds)
-            f.fillColor = bg
-            l.backgroundColor = nil
         } else {
-            fill?.removeFromSuperlayer()
+            endShape(l, fill)
         }
         if let g = fx.boxGradient {
             if let r = shape {
                 let m = (g.mask as? LoomPathLayer) ?? LoomPathLayer()
+                if m.path == nil, shapeCurve != nil { m.path = outline(r, shownBy: l) }
                 m.frame = g.bounds
-                m.path = r.path(g.bounds)
+                setPath(m, r.path(g.bounds))
                 m.fillColor = LoomTheme.rgb(0)
                 g.mask = m
                 g.cornerRadius = 0
@@ -698,14 +392,72 @@ extension Renderer {
             }
         }
         if s.clip, let r = shape {
-            let m = (l.mask as? LoomPathLayer) ?? LoomPathLayer()
-            m.frame = l.bounds
-            m.path = r.path(l.bounds)
+            let m = (LoomCaptureMask.host(of: l).mask as? LoomPathLayer) ?? LoomPathLayer()
+            if m.path == nil, shapeCurve != nil { m.path = outline(r, shownBy: l) }
+            setPath(m, r.path(l.bounds))
             m.fillColor = LoomTheme.rgb(0)
-            l.mask = m
+            LoomCaptureMask.install(m, on: l)
             l.masksToBounds = false
         }
         applyBoxBorder(l, s, border, width: s.borderWidth, radii: radii, needsPath: shape != nil)
+        l.shapedCorners = shape != nil
+    }
+
+    private func endShape(_ l: LoomLayer, _ fill: LoomBoxFillLayer?) {
+        if l.shapedCorners { l.removeAnimation(forKey: "cornerRadius") }
+        l.shapedCorners = false
+        guard let fill else { return }
+        if let curve = l.tintCurve {
+            l.add(curve.animation(keyPath: "backgroundColor", from: (fill.presentation() ?? fill).fillColor), forKey: "backgroundColor")
+        }
+        fill.removeFromSuperlayer()
+    }
+
+    func fillBox(_ l: LoomLayer, _ e: Element, with color: CGColor?, curve: LoomCurve?) {
+        (l.curve, l.animating) = (curve, curve != nil)
+        l.backgroundColor = color
+        repaintDrawnBox(l, e.style)
+        applyBox(l, e, LoomEffectSublayers(l), e.style)
+        (l.curve, l.animating) = (nil, false)
+    }
+
+    private func clipsCorners(_ s: ElementStyle) -> Bool {
+        guard s.clip, s.hasBoxShape, s.element.kind != .circle, s.pathData.isEmpty, let radii = LoomCornerRadii(s.corners, fallback: s.cornerRadius), !radii.drawn else { return false }
+        return radii.uniform.map { radii.masked && $0 > 0 } ?? true
+    }
+
+    private func outline(_ radii: LoomCornerRadii, shownBy l: LoomLayer, inset: CGFloat = 0) -> CGPath {
+        let shown = l.displayed
+        func corner(_ radius: CGFloat) -> CGFloat { l.shapedCorners || radius == 0 ? radius : max(shown.cornerRadius, 0.01) }
+        var start = radii
+        start.topLeading = corner(radii.topLeading)
+        start.topTrailing = corner(radii.topTrailing)
+        start.bottomLeading = corner(radii.bottomLeading)
+        start.bottomTrailing = corner(radii.bottomTrailing)
+        return start.path(shown.bounds, inset: inset)
+    }
+
+    private func setPath(_ shape: LoomShapeLayer, _ path: CGPath) {
+        guard shapeCurve != nil || shape.animatesPath else {
+            shape.path = path
+            return
+        }
+        guard shape.path != path else { return }
+        if LoomSurfaceValues.elementCount(shape.path) != LoomSurfaceValues.elementCount(path) {
+            shape.removeAnimation(forKey: "path")
+            shape.animatesPath = false
+        } else if let shapeCurve {
+            let shown = shape.animatesPath ? shape.presentation() ?? shape : shape
+            shape.add(shapeCurve.animation(keyPath: "path", from: shown.path), forKey: "path")
+            shape.animatesPath = true
+        }
+        shape.path = path
+    }
+
+    private func animateTint(_ shape: CAShapeLayer, _ key: String, from shown: KeyPath<CAShapeLayer, CGColor?>, to color: CGColor?, of l: LoomLayer) {
+        guard let curve = l.tintCurve, shape[keyPath: shown] != color else { return }
+        let old = (shape.presentation() ?? shape)[keyPath: shown]
+        shape.add(curve.animation(keyPath: key, from: old ?? color?.copy(alpha: 0), to: color == nil ? old?.copy(alpha: 0) : nil), forKey: key)
     }
 
     private func applyBoxBorder(_ l: LoomLayer, _ s: ElementStyle, _ border: LoomBorderLayer?, width: CGFloat, radii: LoomCornerRadii?, needsPath: Bool) {
@@ -713,6 +465,7 @@ extension Renderer {
         let dashed = LoomSurfaceValues.dashPattern(s.dash)
         let strokeBorder = sides == .null && width > 0 && (dashed != nil || needsPath)
         guard sides != .null || strokeBorder else {
+            if border != nil { l.removeAnimation(forKey: "borderWidth") }
             border?.removeFromSuperlayer()
             return
         }
@@ -725,11 +478,21 @@ extension Renderer {
         b.frame = l.bounds
         let color = theme.color(s.borderColor, default: "separator")
         if l.borderWidth != 0 { l.borderWidth = 0 }
+        if border == nil { l.removeAnimation(forKey: "borderWidth") }
         if strokeBorder {
             let r = radii ?? LoomCornerRadii(.record(["all": .double(Double(min(l.cornerRadius, min(l.bounds.width, l.bounds.height) / 2)))]), fallback: 0)!
-            b.path = r.path(l.bounds, inset: width / 2)
+            if border == nil, shapeCurve != nil || l.tintCurve != nil {
+                let shown = l.displayed
+                b.path = outline(r, shownBy: l, inset: shown.borderWidth / 2)
+                b.strokeColor = shown.borderWidth > 0 ? shown.borderColor : nil
+                b.lineWidth = shown.borderWidth
+            }
+            let line = r.path(l.bounds, inset: width / 2)
+            if r.drawn { b.path = line } else { setPath(b, line) }
             b.fillColor = nil
+            animateTint(b, "strokeColor", from: \.strokeColor, to: color, of: l)
             b.strokeColor = color
+            if b.lineWidth != width, !l.geometryOnly, let shapeCurve { b.add(shapeCurve.animation(keyPath: "lineWidth", from: (b.presentation() ?? b).lineWidth), forKey: "lineWidth") }
             b.lineWidth = width
             b.lineDashPattern = dashed
             b.lineDashPhase = LoomSurfaceValues.number(s.dash, "phase", default: 0)
@@ -742,9 +505,10 @@ extension Renderer {
             if bottom > 0 { p.addRect(CGRect(x: 0, y: h - bottom, width: w, height: bottom)) }
             if leading > 0 { p.addRect(CGRect(x: 0, y: top, width: leading, height: max(0, h - top - bottom))) }
             if trailing > 0 { p.addRect(CGRect(x: w - trailing, y: top, width: trailing, height: max(0, h - top - bottom))) }
-            b.path = p
+            setPath(b, p)
             b.strokeColor = nil
             b.lineDashPattern = nil
+            if border != nil { animateTint(b, "fillColor", from: \.fillColor, to: color, of: l) }
             b.fillColor = color
         }
     }
@@ -752,7 +516,7 @@ extension Renderer {
     private func applyWallpaper(_ l: LoomLayer, _ e: Element, _ s: ElementStyle, _ fx: inout LoomEffectSublayers) -> Bool {
         let existing = fx.wallpaper
         guard case let .record(g) = s.gradient, g["type"]?.text == "wallpaper" else {
-            existing?.dropPattern()
+            existing?.pattern.drop()
             existing?.removeFromSuperlayer()
             fx.wallpaper = nil
             return false
@@ -771,7 +535,7 @@ extension Renderer {
             break
         }
         guard mode != nil || items.count >= 1 || !(g["pattern"]?.text ?? "").isEmpty else {
-            existing?.dropPattern()
+            existing?.pattern.drop()
             existing?.removeFromSuperlayer()
             fx.wallpaper = nil
             return false
@@ -808,11 +572,11 @@ extension Renderer {
             }
         }
         let count = mode != nil ? themeColors.count : items.count
-        let canvas = wallpaperCanvas(g["canvas"])
+        let canvas = LoomWallpaperLayout.canvas(g["canvas"], screen: Renderer.screenCanvas)
         if canvas == Renderer.screenCanvas { screenWallpapers.add(e) }
         let frame = canvas.map { CGRect(origin: .zero, size: $0 == Renderer.screenCanvas ? (hostView?.bounds.size ?? root.bounds.size) : $0) } ?? l.bounds
         let curve = l.animating ? l.curve : nil
-        LoomWallpaperBackground.setFrame(layer, frame, curve: curve)
+        LoomWallpaperFrame.set(layer, frame, curve: curve)
         layer.contentsScale = l.contentsScale
         if canvas != nil {
             if layer.cornerRadius != 0 { layer.cornerRadius = 0 }
@@ -839,7 +603,7 @@ extension Renderer {
                 rgb = items.map { LoomWallpaperGradient.rgb(theme.color(ColorRef($0), default: "clear")) }
                 wallpaperColors = (items, rgb)
             }
-            LoomWallpaperGradient.apply(layer, rgb: rgb, phase: g["phase"]?.asInt ?? themePhase, duration: LoomEffects.number(g["duration"]) ?? 0.5)
+            LoomWallpaperGradient.apply(layer, rgb: rgb, phase: g["phase"]?.asInt ?? themePhase, duration: min(Double(LoomEffects.number(g["duration"]) ?? 0.5), limits.duration))
         } else {
             if layer.contents != nil {
                 layer.contents = nil
@@ -863,13 +627,13 @@ extension Renderer {
             if image == nil, !patternName.isEmpty, let source = images, source.handles(patternName) {
                 image = layer.sourcePattern(patternName, source: source, size: frame.size, scale: max(1, l.contentsScale))
             } else {
-                layer.dropPattern()
+                layer.pattern.drop()
             }
             if let image = image {
                 patternSize = LoomWallpaperBackground.pointSize(image, scale: l.contentsScale)
             }
         } else {
-            layer.dropPattern()
+            layer.pattern.drop()
         }
         var explicitSize: CGSize?
         if case let .list(wh)? = g["patternSize"], wh.count == 2 {
@@ -881,8 +645,8 @@ extension Renderer {
         let invert = (invertValue == .null ? theme.isDark : invertValue.isTruthy) || count == 1
         let blend = count > 0 && !invert
         let intensity = Float(abs(intensityValue) / 100)
-        if !layer.patternName.isEmpty {
-            layer.patternArgs = LoomWallpaperPatternArgs(size: explicitSize, tiled: count > 1, blend: blend, opacity: blend ? intensity : 1, fromBottom: count > 0)
+        if !layer.pattern.name.isEmpty {
+            layer.pattern.args = LoomWallpaperPatternArgs(size: explicitSize, tiled: count > 1, blend: blend, opacity: blend ? intensity : 1, fromBottom: count > 0)
         }
         LoomWallpaperBackground.applyPattern(layer, image: image, size: patternSize, tiled: count > 1, blend: blend, opacity: blend ? intensity : 1, fromBottom: count > 0, curve: curve)
         l.backgroundColor = nil
@@ -969,25 +733,14 @@ extension Renderer {
         } else if cutout, radius == 0, corner > 0 {
             band.drawnRadius = -1
         }
-        let vertical = g["vertical"]?.isTruthy ?? false
-        let isStatic = g["static"]?.isTruthy ?? false
-        let size = max(1, LoomEffects.number(g["band"]) ?? (vertical ? 250 : 320))
-        let key = LoomShimmerImageKey(fill: fill, shine: shine, band: size, vertical: vertical, space: space)
+        let sweep = LoomShimmerSweep(g, size: bounds.size)
+        let key = LoomShimmerImageKey(fill: fill, shine: shine, band: sweep.band, vertical: sweep.vertical, space: space)
         if band.contentsScale != l.contentsScale { band.contentsScale = l.contentsScale }
         if band.image != key {
             band.image = key
             band.contents = LoomShimmer.image(key)
         }
-        var area = bounds.size
-        if case let .list(wh)? = g["within"], wh.count == 2, let w = wh[0].asDouble, let h = wh[1].asDouble, w > 0, h > 0 {
-            area = CGSize(width: min(w, 16384), height: min(h, 16384))
-        }
-        var origin = CGPoint.zero
-        if case let .list(xy)? = g["at"], xy.count == 2 {
-            origin = CGPoint(x: xy[0].asDouble ?? 0, y: xy[1].asDouble ?? 0)
-        }
-        let duration = max(0.05, LoomEffects.number(g["duration"]) ?? (isStatic ? 0.7 : 1.5))
-        LoomShimmer.layout(band, LoomShimmerSweep(area: area, origin: origin, band: size, duration: duration, isStatic: isStatic, vertical: vertical))
+        LoomShimmer.layout(band, sweep)
         LoomShimmer.applyOutside(host, band, color: outside, radius: corner, scale: l.contentsScale, space: space)
         return true
     }
@@ -1010,26 +763,13 @@ extension Renderer {
         return resolved
     }
 
-    private func wallpaperCanvas(_ v: Value?) -> CGSize? {
-        switch v {
-        case let .string(s)? where s == "screen":
-            return Renderer.screenCanvas
-        case let .list(wh)? where wh.count == 2:
-            let w = wh[0].asDouble ?? 0, h = wh[1].asDouble ?? 0
-            guard w > 0, h > 0 else { return nil }
-            return CGSize(width: min(w, 16384), height: min(h, 16384))
-        default:
-            return nil
-        }
-    }
-
     private func applyGradient(_ l: LoomLayer, _ e: Element, _ s: ElementStyle, _ fx: inout LoomEffectSublayers) {
         let gradient = s.gradient
         if gradient.isNull, !l.hasEffectSublayers { return }
         if applyWallpaper(l, e, s, &fx) { return }
         if applyShimmer(l, e, s, &fx) { return }
         if case let .record(g) = gradient, let name = g["space"]?.asString, !name.isEmpty {
-            applySpaceGradient(l, gradient, &fx, name: name, samples: LoomGradientSpaces.samples(g), sampleAt: LoomGradientSpaces.sampleAt(g))
+            applySpaceGradient(l, gradient, &fx, name: name, samples: LoomGradientSampling.samples(g), sampleAt: LoomGradientSampling.sampleAt(g))
             return
         }
         let existing = fx.gradient
@@ -1051,10 +791,14 @@ extension Renderer {
             l.hasEffectSublayers = true
             fx.gradient = layer
             if l.paintHost === l { fx.boxGradient = layer }
+            if shapeCurve != nil { (layer.frame, layer.cornerRadius) = (l.displayed.bounds, l.displayed.cornerRadius) }
             if let k = l.keyframes, k.lists["gradientColors"] != nil || k.lists["gradientStops"] != nil || k.values["startAngle"] != nil { l.keyframes = nil }
         }
-        if layer.frame != l.bounds { layer.frame = l.bounds }
-        if layer.cornerRadius != l.cornerRadius { layer.cornerRadius = l.cornerRadius }
+        LoomWallpaperFrame.set(layer, l.bounds, curve: shapeCurve)
+        if layer.cornerRadius != l.cornerRadius {
+            if layer.mask == nil, !l.geometryOnly, let shapeCurve { layer.add(shapeCurve.animation(keyPath: "cornerRadius", from: (layer.presentation() ?? layer).cornerRadius), forKey: "cornerRadius") }
+            layer.cornerRadius = l.cornerRadius
+        }
         if layer.masksToBounds != (l.cornerRadius > 0) { layer.masksToBounds = l.cornerRadius > 0 }
         l.backgroundColor = nil
         guard layer.applied != gradient || layer.appliedTheme != themeGeneration else { return }
@@ -1099,7 +843,7 @@ extension Renderer {
     }
 
     private func applyPath(_ l: LoomLayer, _ s: ElementStyle, _ existing: LoomPathLayer?, animated curve: LoomCurve?) {
-        guard !s.pathData.isEmpty, let path = LoomEffects.path(s.pathData) else {
+        guard !s.pathData.isEmpty, let path = LoomPathData.path(s.pathData) else {
             existing?.removeFromSuperlayer()
             return
         }
@@ -1120,12 +864,18 @@ extension Renderer {
             }
             if p.strokeStart != strokeStart { layer.add(curve.animation(keyPath: "strokeStart", from: p.strokeStart), forKey: "strokeStart") }
             if p.strokeEnd != strokeEnd { layer.add(curve.animation(keyPath: "strokeEnd", from: p.strokeEnd), forKey: "strokeEnd") }
+            if layer.lineWidth != s.borderWidth, l.shader == nil { layer.add(curve.animation(keyPath: "lineWidth", from: p.lineWidth), forKey: "lineWidth") }
         }
         layer.path = newPath
         layer.strokeStart = max(0, min(1, strokeStart))
         layer.strokeEnd = max(0, min(1, strokeEnd))
-        layer.fillColor = theme.colorOrNil(s.background ?? s.foreground)
-        layer.strokeColor = s.borderWidth > 0 ? theme.color(s.borderColor, default: "separator") : nil
+        let fill = theme.colorOrNil(s.background ?? s.foreground), stroke = s.borderWidth > 0 ? theme.color(s.borderColor, default: "separator") : nil
+        if existing != nil {
+            animateTint(layer, "fillColor", from: \.fillColor, to: fill, of: l)
+            animateTint(layer, "strokeColor", from: \.strokeColor, to: stroke, of: l)
+        }
+        layer.fillColor = fill
+        layer.strokeColor = stroke
         layer.lineWidth = s.borderWidth
         if let d = LoomSurfaceValues.dashPattern(s.dash) {
             layer.lineDashPattern = d
@@ -1180,6 +930,8 @@ extension Renderer {
                     LoomCaptureMask.setRequest(nil, on: l)
                     l.mask = mask
                     self.applyMask(l, e.style)
+                    self.applyBox(l, e, LoomEffectSublayers(l), e.style)
+                    if let host = l.surface?.maskHost { LoomCaptureMask.install(host, on: l) }
                 }
                 return
             }
@@ -1187,7 +939,7 @@ extension Renderer {
         LoomCaptureMask.setRequest(nil, on: l)
         if l.mask is LoomCaptureMask || l.mask is LoomCaptureMask.Placeholder { recycleCaptureMask(l) }
         if s.mask == .null {
-            if l.modelHasMask, !(l.mask is LoomRevealMask) { l.mask = nil }
+            if l.modelHasMask, !(l.mask is LoomRevealMask), !(l.mask is LoomPathLayer && clipsCorners(s)) { l.mask = nil }
             return
         }
         applyMask(l, bounds: l.bounds, shimmerBounds: bounds, s)
@@ -1212,18 +964,9 @@ extension Renderer {
             if let name = r["image"]?.text { image = theme.images?(name) }
         default: shape = ""
         }
-        if shape == "pending" || shape == "thinking" {
+        if let sweep = LoomPendingSweep(mask, width: bounds.width) {
             let m = (l.mask as? LoomPendingMask) ?? LoomPendingMask()
             if l.mask !== m { l.mask = m }
-            var sweep = LoomPendingMask.Sweep()
-            if shape == "thinking" {
-                sweep = LoomPendingMask.Sweep(band: max(LoomPendingMask.band, bounds.width), alpha: 0.6, period: 1, curve: .easeInEaseOut)
-            }
-            if case let .record(r) = mask {
-                if let v = r["period"]?.asDouble, v.isFinite { sweep.period = v }
-                if let v = r["alpha"]?.asDouble, v.isFinite { sweep.alpha = CGFloat(v) }
-                if let v = r["band"]?.asDouble, v.isFinite, v > 0 { sweep.band = CGFloat(v) }
-            }
             m.update(bounds, sweep: sweep)
             return
         }
@@ -1243,7 +986,7 @@ extension Renderer {
             if m.data != data || m.outline != outline {
                 m.data = data
                 m.outline = outline
-                m.path = LoomEffects.path(data).map { outline?.path(around: $0) ?? $0 }
+                m.path = LoomPathData.path(data).map { outline?.path(around: $0) ?? $0 }
             }
             let width = outline == nil ? max(0, LoomEffects.number(r["stroke"]) ?? 0) : 0
             m.fillColor = width > 0 ? nil : LoomTheme.rgb(0)
@@ -1264,13 +1007,13 @@ extension Renderer {
             return
         }
         if let image = image {
-            if case let .record(record) = mask, let (scale, center) = slicedMaskGeometry(record, image: image) {
+            if case let .record(record) = mask, let sliced = LoomSlicedMaskGeometry(record, width: image.width, height: image.height) {
                 let m = (l.mask as? LoomSlicedImageMask) ?? slicedMasks.popLast() ?? LoomSlicedImageMask()
                 if m.anchorPoint != .zero { m.anchorPoint = .zero }
                 if m.frame != bounds { m.frame = bounds }
-                if m.contentsScale != scale { m.contentsScale = scale }
+                if m.contentsScale != sliced.scale { m.contentsScale = sliced.scale }
                 if m.contentsGravity != .resize { m.contentsGravity = .resize }
-                if m.contentsCenter != center { m.contentsCenter = center }
+                if m.contentsCenter != sliced.center { m.contentsCenter = sliced.center }
                 if (m.contents as AnyObject?) !== image { m.contents = image }
                 if l.mask !== m { l.mask = m }
                 if let owner = l as? LoomLayer {
@@ -1287,38 +1030,11 @@ extension Renderer {
         }
         let m = (l.mask as? LoomPathLayer) ?? LoomPathLayer()
         m.frame = bounds
-        let b = CGRect(origin: .zero, size: bounds.size)
-        let r = shape == "circle" ? b.insetBy(dx: max(0, (b.width - b.height) / 2), dy: max(0, (b.height - b.width) / 2)) : b
-        let radius = min(r.width, r.height) / 2
-        m.path = CGPath(roundedRect: r, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        let outline = LoomShapeMaskGeometry(circle: shape == "circle", in: bounds.size)
+        let path = CGPath(roundedRect: outline.frame, cornerWidth: outline.radius, cornerHeight: outline.radius, transform: nil)
+        if l is LoomCaptureMask { m.path = path } else { setPath(m, path) }
         m.fillColor = LoomTheme.rgb(0)
         l.mask = m
-    }
-
-    private func slicedMaskGeometry(_ record: LoomRecord, image: CGImage) -> (CGFloat, CGRect)? {
-        guard let mode = record["slice"]?.asString else { return nil }
-        let scale: CGFloat
-        switch record["assetScale"] {
-        case let .int(value)?: scale = CGFloat(value)
-        case let .double(value)?: scale = CGFloat(value)
-        default: return nil
-        }
-        guard scale.isFinite, scale > 0 else { return nil }
-        let parts = mode.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-        guard parts.count == 2, parts[0] == "slice" else { return nil }
-        let fields = parts[1].split(whereSeparator: { $0.isWhitespace || $0 == "," })
-        guard fields.count == 4 else { return nil }
-        let values = fields.compactMap { Double($0) }.map { CGFloat($0) }
-        guard values.count == 4, values.allSatisfy({ $0.isFinite && $0 >= 0 }) else { return nil }
-        let size = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
-        guard size.width.isFinite, size.width > 0, size.height.isFinite, size.height > 0 else { return nil }
-        let horizontalCaps = values[1] + values[3], verticalCaps = values[0] + values[2]
-        guard horizontalCaps == 0 || horizontalCaps + 1 <= size.width,
-              verticalCaps == 0 || verticalCaps + 1 <= size.height else { return nil }
-        let insets = NSEdgeInsets(top: values[0], left: values[1], bottom: values[2], right: values[3])
-        let center = LoomImageTransform.contentsCenter(insets, imageSize: size)
-        guard center.width > 0, center.height > 0 else { return nil }
-        return (scale, center)
     }
 
     func recycleCaptureMask(_ l: CALayer) {
@@ -1348,10 +1064,73 @@ extension Renderer {
                 layer.removeFromSuperlayer()
             }
         }
+        l.shapedCorners = false
         l.setMaskedCorners(LoomCornerRadii.all)
         l.setCornerCurve(continuous: false)
         if l.filters != nil { l.filters = nil }
         l.hasFilters = false
         resetSurface(l)
+    }
+}
+
+extension LoomGradientLayer: LoomGradientSpaceLayer {
+    func gradientExtent(in root: CALayer) -> (top: CGFloat, height: CGFloat)? {
+        guard superlayer != nil else { return nil }
+        return (convert(bounds, to: root).minY, bounds.height)
+    }
+
+    func showGradientColors(_ colors: [CGColor]?) {
+        if colors != nil || self.colors != nil { self.colors = colors }
+    }
+}
+
+extension Renderer {
+    func applySpaceGradient(_ l: LoomLayer, _ gradient: Value, _ fx: inout LoomEffectSublayers, name: String, samples: Int, sampleAt: CGFloat?) {
+        let layer = fx.gradient ?? LoomGradientLayer()
+        if fx.gradient == nil {
+            l.paintHost.insertSublayer(layer, at: 0)
+            l.hasEffectSublayers = true
+            fx.gradient = layer
+            if l.paintHost === l { fx.boxGradient = layer }
+        }
+        if layer.frame != l.bounds { layer.frame = l.bounds }
+        if layer.cornerRadius != l.cornerRadius { layer.cornerRadius = l.cornerRadius }
+        if layer.masksToBounds != (l.cornerRadius > 0) { layer.masksToBounds = l.cornerRadius > 0 }
+        l.backgroundColor = nil
+        if layer.applied != gradient {
+            layer.applied = gradient
+            layer.appliedTheme = -1
+            layer.type = .axial
+            layer.locations = nil
+            layer.startPoint = CGPoint(x: 0.5, y: 0)
+            layer.endPoint = CGPoint(x: 0.5, y: 1)
+        }
+        gradientSpaces.bind(layer, space: name, samples: samples, sampleAt: sampleAt)
+        gradientSpaces.resample(layer, in: root)
+    }
+}
+
+extension LoomView {
+    public func setGradientSpace(_ name: String, offset: CGFloat, color: @escaping (CGFloat) -> CGColor) {
+        renderer.gradientSpaces.set(name, offset: offset, color: color)
+        resampleGradientSpace(name)
+    }
+
+    public func setGradientSpaceOffset(_ name: String, _ offset: CGFloat) {
+        guard renderer.gradientSpaces.move(name, offset: offset) else { return }
+        resampleGradientSpace(name)
+    }
+
+    public func removeGradientSpace(_ name: String) {
+        guard renderer.gradientSpaces.remove(name) else { return }
+        resampleGradientSpace(name)
+    }
+
+    private func resampleGradientSpace(_ name: String) {
+        guard renderer.gradientSpaces.hasBindings else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        renderer.gradientSpaces.resample(in: renderer.root, only: name)
+        CATransaction.commit()
     }
 }

@@ -38,6 +38,7 @@ extension Codegen {
         var fields: [(String, ExprAST)] = [("kind", .literal(.string(tilemap ? "tilemap" : "sprite")))]
         var scale = 1.0
         for (i, a) in args.enumerated() {
+            let loc = a.loc ?? loc
             guard case let .expr(e) = a.value else { throw error("\(name) takes values", loc) }
             if a.label == nil && i == 0 {
                 guard case let .literal(.string(id)) = e else { throw error("\(name)(\"name\") names a top-level \(keyword) declaration", loc) }
@@ -73,10 +74,13 @@ extension Codegen {
         let outer = order
         defer { order = outer }
         order = [:]
-        for (label, e) in decl.args {
-            guard let label else { throw error("\(keyword) takes labelled values", decl.loc) }
+        let allowed = keyword == "pixels" ? Codegen.pixelsLabels : keyword == "spritesheet" ? Codegen.spritesheetLabels : Codegen.tilemapLabels
+        for a in decl.args {
+            let loc = a.loc ?? decl.loc
+            guard let label = a.label, case let .expr(e) = a.value else { throw error("\(keyword) takes labelled values", loc) }
+            guard allowed.contains(label) else { throw unknownArgumentError(keyword, label, allowed: allowed, loc) }
             if case let .record(items) = e { order[label] = items.map(\.0) }
-            guard let v = try constant(e, scope) else { throw error("\(keyword) \(label): must be a constant", decl.loc) }
+            guard let v = try constant(e, scope) else { throw error("\(keyword) \(label): must be a constant", loc) }
             values[label] = v
         }
         let value: Value
@@ -104,12 +108,6 @@ extension Codegen {
         error("unknown \(keyword) argument \(name) (\(allowed.sorted().joined(separator: ", ")))", loc)
     }
 
-    func checkLabels(_ values: [String: Value], _ allowed: Set<String>, _ keyword: String, _ loc: Location) throws {
-        for k in values.keys.sorted() where !allowed.contains(k) {
-            throw unknownArgumentError(keyword, k, allowed: allowed, loc)
-        }
-    }
-
     static func atlasGridCount(total: Int, cell: Int, margin: Int, spacing: Int) -> Int {
         max(1, (total - 2 * margin + spacing) / (cell + spacing))
     }
@@ -129,7 +127,6 @@ extension Codegen {
     }
 
     func pixelArt(_ values: [String: Value], _ loc: Location) throws -> LoomPixelArt {
-        try checkLabels(values, Codegen.pixelsLabels, "pixels", loc)
         guard case let .record(p)? = values["palette"] else { throw error("pixels palette: is a record [\"a\": \"#rrggbb\", …]", loc) }
         var palette: [(key: Character, rgba: UInt32)] = []
         for k in p.keys {
@@ -158,7 +155,6 @@ extension Codegen {
     }
 
     mutating func spriteSheet(_ values: [String: Value], _ loc: Location) throws -> Value {
-        try checkLabels(values, Codegen.spritesheetLabels, "spritesheet", loc)
         guard let image = values["image"]?.asString, !image.isEmpty else { throw error("spritesheet image: names a pixels declaration or an image", loc) }
         guard let (fw, fh) = Codegen.size2(values["frame"], 16), fw >= 1, fh >= 1, fw <= 4096, fh <= 4096 else { throw error("spritesheet frame: is a size or [width, height]", loc) }
         let pixels = try pixelsValue(named: image, loc)
@@ -186,7 +182,7 @@ extension Codegen {
                 var events: [LoomSpriteEvent] = []
                 if case let .record(ev)? = clip["events"] {
                     for k in ev.keys {
-                        guard let f = Int32(k), let n = ev[k]?.asString else { throw error("clip \(name) events: maps a frame position \"0\", \"1\", … to an event name", loc) }
+                        guard let f = Int32(k), f >= 0, f < frames.count, let n = ev[k]?.asString else { throw error("clip \(name) events: maps a frame position \"0\"…\"\(frames.count - 1)\" to an event name", loc) }
                         events.append(LoomSpriteEvent(frame: f, name: n))
                     }
                 } else if let ev = clip["events"] {
@@ -219,14 +215,38 @@ extension Codegen {
         }
     }
 
+    func checkRuntimeLimits(_ map: LoomTilemap) throws {
+        func check(_ name: String, _ value: Int, limit: Int = 1024) throws {
+            guard value <= limit else { throw LoomTilemapError("\(name) is \(value), limit \(limit)") }
+        }
+        try check("tilewidth", map.tileWidth)
+        try check("tileheight", map.tileHeight)
+        for tileset in map.tilesets {
+            let owner = "tileset at firstgid \(tileset.firstGid):"
+            let hasPolygons = tileset.tiles.values.contains { $0.collision == .slopeRight || $0.collision == .slopeLeft || $0.collision == .custom && !$0.shapes.isEmpty }
+            if !tileset.image.isEmpty || hasPolygons {
+                try check("\(owner) tilewidth", tileset.tileWidth)
+                try check("\(owner) tileheight", tileset.tileHeight)
+            }
+            if !tileset.image.isEmpty {
+                try check("\(owner) margin", tileset.margin)
+                try check("\(owner) spacing", tileset.spacing)
+                try check("\(owner) columns", tileset.columns, limit: 4096)
+            }
+            for (id, info) in tileset.tiles.sorted(by: { $0.key < $1.key }) where info.collision == .custom && info.shapes.count > 8 {
+                throw LoomTilemapError("\(owner) tile \(id) has \(info.shapes.count) collision shapes, limit 8")
+            }
+        }
+    }
+
     mutating func tilemap(_ values: [String: Value], _ loc: Location) throws -> Value {
-        try checkLabels(values, Codegen.tilemapLabels, "tilemap", loc)
         var pixels: [String: Value] = [:]
         if let tiled = values["tiled"] {
             guard values.count == 1, let text = tiled.asString else { throw error("tilemap tiled: takes the map alone (Tiled JSON or a .tmj path)", loc) }
             let source = try tiledText(text, loc)
             guard source.utf8.count <= LoomTiled.maxBytes else { throw error("tilemap tiled: map is larger than \(LoomTiled.maxBytes >> 20) MB", loc) }
             let map = try LoomTiled.parse(source)
+            try checkRuntimeLimits(map)
             for ts in map.tilesets { if let art = try pixelsValue(named: ts.image, loc) { pixels[ts.image] = art } }
             return LoomGameValues.tilemap(map, pixels: pixels)
         }
@@ -280,13 +300,19 @@ extension Codegen {
             throw error("tilemap needs data: \"\"\"rows\"\"\" or layers: [\"name\": \"\"\"rows\"\"\", …]", loc)
         }
         guard !sources.isEmpty, sources.count <= LoomTilemap.maxLayers else { throw error("tilemap has 1…\(LoomTilemap.maxLayers) layers", loc) }
-        let collides: Set<String>? = values["collides"]?.asList.map { Set($0.compactMap { $0.asString }) }
+        var collides: Set<String>?
+        if let value = values["collides"] {
+            let names = value.asList?.compactMap { $0.asString } ?? []
+            guard let list = value.asList, list.count == names.count, names.allSatisfy({ name in sources.contains { $0.0 == name } }) else {
+                throw error("tilemap collides: is a list of layer names: \(sources.map { "\"" + $0.0 + "\"" }.joined(separator: ", "))", loc)
+            }
+            collides = Set(names)
+        }
         var built: [(name: String, width: Int, height: Int, gids: [UInt32])] = []
         var objects: [LoomMapObject] = []
         for (name, text) in sources {
             var rows = text.split(omittingEmptySubsequences: false) { $0 == "\n" || $0 == "\r\n" }.map(String.init)
-            while let f = rows.first, f.trimmingCharacters(in: .whitespaces).isEmpty { rows.removeFirst() }
-            while let l = rows.last, l.trimmingCharacters(in: .whitespaces).isEmpty { rows.removeLast() }
+            if let last = rows.last, last.trimmingCharacters(in: .whitespaces).isEmpty { rows.removeLast() }
             if !markers.isEmpty {
                 for (y, row) in rows.enumerated() {
                     var cleaned = ""

@@ -18,12 +18,59 @@ struct LoomAccessibilityGroupContext: Equatable {
     let segmentParent: ObjectIdentifier?
 }
 
-struct LoomAccessibilityInfo {
-    var role: NSAccessibility.Role
-    var label: String
-    var value: Any?
-    var help: String?
-    var enabled: Bool
+final class LoomSegmentAccessibilityItem: NSAccessibilityElement {
+    let id: String
+    weak var view: LoomView?
+    weak var element: Element?
+
+    init(id: String) {
+        self.id = id
+        super.init()
+    }
+
+    private var options: [LoomSegmentOption] {
+        guard let element else { return [] }
+        return LoomSegmentOption.read(element.style.steps)
+    }
+
+    var index: Int? { options.firstIndex(where: { $0.id == id }) }
+
+    override func isAccessibilityElement() -> Bool {
+        guard let view, let element else { return false }
+        return index != nil && view.isMountedAccessibilityRowProxy(element)
+    }
+
+    override func accessibilityRole() -> NSAccessibility.Role? { .radioButton }
+
+    override func accessibilityLabel() -> String? { options.first(where: { $0.id == id })?.title }
+
+    override func isAccessibilityEnabled() -> Bool { element?.style.disabled == false && isAccessibilityElement() }
+
+    override func isAccessibilitySelected() -> Bool {
+        guard let layer = element?.renderObject as? SegmentsLayer, let index else { return false }
+        return layer.isAccessibilitySelected(id: id, index: index)
+    }
+
+    override func accessibilityValue() -> Any? { NSNumber(value: isAccessibilitySelected()) }
+
+    override func accessibilityFrame() -> NSRect {
+        guard let view, let element, let layer = element.renderObject as? SegmentsLayer, let index else { return .zero }
+        let slots = layer.slotFrames
+        guard slots.indices.contains(index) else { return .zero }
+        return view.screenFrame(element, clipped: false, includesOffscreen: true, relativeRect: slots[index])
+    }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard isAccessibilityEnabled(), let view, let element, !view.isBusy(element), let index,
+              let layer = element.renderObject as? SegmentsLayer else { return false }
+        view.pickSegment(element, index, changed: index != layer.selectedIndex)
+        return true
+    }
+
+    override func accessibilityPerformShowMenu() -> Bool {
+        guard isAccessibilityEnabled(), let view, let element, let index else { return false }
+        return view.openSegmentMenu(element, index: index)
+    }
 }
 
 final class LoomAccessibilityElement: NSAccessibilityElement {
@@ -67,12 +114,12 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
 
     private var info: LoomAccessibilityInfo? {
         guard isCurrentRowProxyModel, let view = view, let element = element, isCurrentLink(element) else { return nil }
-        if let textAction { return LoomAccessibilityInfo(role: .link, label: textAction.label, value: nil, help: nil, enabled: true) }
-        if let link = link { return LoomAccessibilityInfo(role: .link, label: link.text, value: nil, help: nil, enabled: true) }
+        if let textAction { return LoomAccessibilityInfo(role: .link, label: textAction.label, value: nil, help: nil, enabled: !element.style.disabled) }
+        if let link = link { return LoomAccessibilityInfo(role: .link, label: link.text, value: nil, help: nil, enabled: !element.style.disabled) }
         return view.accessibilityInfo(for: element, prefix: prefix)
     }
 
-    override func accessibilityRole() -> NSAccessibility.Role? { scrollArea ? .scrollArea : info?.role ?? .unknown }
+    override func accessibilityRole() -> NSAccessibility.Role? { scrollArea ? .scrollArea : info?.role.native ?? .unknown }
     override func accessibilityLabel() -> String? {
         if scrollArea {
             let explicit = element?.style.accessibilityLabel ?? ""
@@ -85,15 +132,10 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
         return label
     }
     override func accessibilityValue() -> Any? {
-        if scrollArea, let element {
-            let maximum = Self.maximumScrollOffset(element)
-            let offset = element.kind == .hscroll ? element.scrollOffset.x : element.scrollOffset.y
-            return NSNumber(value: maximum > 0 ? Double(offset / maximum) : 0)
-        }
+        if scrollArea, let element { return NSNumber(value: element.scrolledFraction) }
         let value = info?.value
-        guard let view, let element, view.runtime.hasBusy, !(value is NSNumber), element.isInBusySubtree, view.isInteractive(element) else { return value }
-        if let text = value as? String, !text.isEmpty { return text + ", " + LoomView.busyLoadingText }
-        return LoomView.busyLoadingText
+        guard let view, let element else { return value?.native }
+        return view.valueWhileBusy(value, of: element, loading: LoomView.busyLoadingText)?.native
     }
     override func accessibilityHelp() -> String? { info?.help }
     override func isAccessibilityEnabled() -> Bool { info?.enabled ?? false }
@@ -144,8 +186,8 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
     override func accessibilityChildren() -> [Any]? {
         if scrollArea { return groupChildren }
         guard !isVirtualRowProxy, mountedRowProxy != false, link == nil, let view = view, let element = element else { return nil }
-        if LoomView.role(named: element.style.accessibilityRole) == .tabGroup { return view.tabGroupChildren(of: element, parent: self) }
-        if LoomView.hasAccessibilityChildren(role: element.style.accessibilityRole) {
+        if LoomAccessibilityRole(named: element.style.accessibilityRole) == .tabGroup { return view.tabGroupChildren(of: element, parent: self) }
+        if LoomAccessibilityRole.exposesChildren(named: element.style.accessibilityRole) {
             if isDetachedVisibleRowProxy { return groupChildren }
             view.refreshAccessibilityGroupsIfNeeded()
             return view.accessibilityElements[ObjectIdentifier(element)] === self ? groupChildren : []
@@ -158,7 +200,7 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
         guard rowProxy != false else { return }
         super.setAccessibilityFocused(focused)
         guard focused, !isDetachedVisibleRowProxy, let view = view, let element = element else { return }
-        if element.kind == .textField || element.kind.isFieldInput, view.materialize(element) != nil {
+        if element.kind == .textField || element.kind.isFieldInput, view.materialize(element) != nil || view.textField(for: element)?.isEnabled == true {
             view.focus(element)
             return
         }
@@ -181,6 +223,7 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
             if isVirtualRowProxy { _ = view.prepareAccessibilityRowAction(element) }
             return false
         }
+        if element.style.disabled, link != nil || view.singleLink(element) != nil { return false }
         if let textAction {
             return view.performAccessibilityTextAction("tap", element: element, index: textAction.index, id: textAction.id)
         }
@@ -199,7 +242,7 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
             view.openLink(element, target)
             return true
         }
-        if element.kind == .textField || element.kind.isFieldInput, view.materialize(element) != nil {
+        if element.kind == .textField || element.kind.isFieldInput, view.materialize(element) != nil || view.textField(for: element) != nil {
             view.focus(element)
             return true
         }
@@ -218,7 +261,8 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
 
     private func adjust(up: Bool) -> Bool {
         guard let view, let element, !view.isBusy(element) else { return false }
-        guard link == nil, mountedRowProxy != false, view.adjust(element, up: up) else { return view.step(element, up: up) }
+        let adjusted = link == nil && mountedRowProxy != false && view.adjust(element, up: up)
+        guard adjusted || view.step(element, up: up) else { return false }
         NSAccessibility.post(element: self, notification: .valueChanged)
         return true
     }
@@ -239,10 +283,6 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
     private static let pageDownAction = NSAccessibility.Action(rawValue: "AXScrollDownByPage")
     private static let pageLeftAction = NSAccessibility.Action(rawValue: "AXScrollLeftByPage")
     private static let pageRightAction = NSAccessibility.Action(rawValue: "AXScrollRightByPage")
-
-    static func maximumScrollOffset(_ element: Element) -> CGFloat {
-        element.kind == .hscroll ? max(0, element.contentSize.width - element.frame.width) : element.maxScrollOffset
-    }
 
     private var exposesRowProxyActions: Bool {
         guard mountedRowProxy != false, link == nil, let view = view, let element = element else { return false }
@@ -270,15 +310,8 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
 
     override func accessibilityPerformAction(_ action: NSAccessibility.Action) {
         if scrollArea, let view, let element {
-            if element.kind == .hscroll {
-                let page = max(1, element.frame.width - 24)
-                if action == Self.pageLeftAction { view.scrollAxis(element, to: element.scrollOffset.x - page, animated: true) }
-                if action == Self.pageRightAction { view.scrollAxis(element, to: element.scrollOffset.x + page, animated: true) }
-            } else {
-                let page = element.pageDistance
-                if action == Self.pageUpAction { view.scrollAxis(element, to: element.scrollOffset.y - page, animated: true) }
-                if action == Self.pageDownAction { view.scrollAxis(element, to: element.scrollOffset.y + page, animated: true) }
-            }
+            let pages: [NSAccessibility.Action: LoomScrollPage] = [Self.pageLeftAction: .left, Self.pageRightAction: .right, Self.pageUpAction: .up, Self.pageDownAction: .down]
+            if let offset = pages[action].flatMap(element.scrollOffset(turning:)) { view.scrollAxis(element, to: offset, animated: true) }
             return
         }
         guard exposesRowProxyActions, let view = view, let element = element else { return }
@@ -296,7 +329,7 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
 
     override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
         guard mountedRowProxy != false, link == nil, let view = view, let element = element else { return nil }
-        let actions = view.moveActions(for: element) + view.sliderActions(for: element) + view.segmentActions(for: element) + view.chartActions(for: element) + view.namedActions(for: element)
+        let actions = view.moveActions(for: element) + view.swipeActions(for: element) + view.sliderActions(for: element) + view.segmentActions(for: element) + view.chartActions(for: element) + view.namedActions(for: element)
         if view.runtime.hasBusy {
             for action in actions {
                 let handler = action.handler
@@ -314,242 +347,76 @@ final class LoomAccessibilityElement: NSAccessibilityElement {
         case #selector(accessibilityPerformShowMenu):
             return isActionlessGroupRowProxy || (link == nil && view.menuTarget(element) != nil)
         case #selector(accessibilityPerformIncrement), #selector(accessibilityPerformDecrement):
-            return link == nil && ((element.kind == .slider && (element.style.binding != nil || element.style.onChange != nil)) || (element.kind == .stepSlider && view.isInteractive(element)) || view.isAdjustable(element))
+            return link == nil && view.takesAccessibilityAdjust(element)
         case #selector(accessibilityPerformPress):
             guard isCurrentLink(element) else { return false }
-            if link != nil || isActionlessGroupRowProxy { return true }
-            if view.accessibilityPressAction(for: element) != nil { return !element.style.disabled }
-            return view.singleLink(element) != nil || view.isInteractive(element)
+            return isActionlessGroupRowProxy || (link == nil ? view.takesAccessibilityPress(element) : !element.style.disabled)
         default:
             return super.isAccessibilitySelectorAllowed(selector)
         }
     }
 }
 
-extension LoomView {
-    func accessibilityPressAction(for element: Element) -> Int32? {
-        trust == .app ? element.style.onAccessibilityPress : nil
-    }
-
-    static func role(named name: String) -> NSAccessibility.Role? {
-        switch name {
-        case "button", "buttonWithChildren": return .button
-        case "checkBox", "checkbox", "switch": return .checkBox
-        case "radioButton", "radio": return .radioButton
-        case "staticText", "staticTextValue", "text", "sensitive": return .staticText
-        case "link": return .link
-        case "image": return .image
-        case "slider": return .slider
-        case "levelIndicator": return .levelIndicator
-        case "progressIndicator": return .progressIndicator
-        case "group", "groupWithChildren": return .group
-        case "row": return .row
-        case "menuItem": return .menuItem
-        case "tabGroup": return .tabGroup
-        default: return nil
-        }
-    }
-
-    static func hasAccessibilityChildren(role: String) -> Bool {
-        role == "groupWithChildren" || role == "buttonWithChildren"
-    }
-
-    private static func isState(_ role: NSAccessibility.Role) -> Bool { role == .checkBox || role == .radioButton }
-
-    private static func trimmingChevron(_ text: String) -> String {
-        var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        while let last = result.last, [">", "›", "→", "❯"].contains(last), result.count > 1 {
-            result.removeLast()
-            result = result.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return result
-    }
-
-    func accessibilityRole(for e: Element) -> NSAccessibility.Role? {
-        var parsedText: NSString?
-        return accessibilityRole(for: e, parsedText: &parsedText)
-    }
-
-    private func accessibilityRole(for e: Element, parsedText: inout NSString?) -> NSAccessibility.Role? {
-        let explicit = e.style.accessibilityRole
-        if explicit == "none" { return nil }
-        if let role = LoomView.role(named: explicit) { return role }
-        switch e.kind {
-        case .text:
-            if textBox(e)?.actions.isEmpty == false, textActionHandler(e) != nil { return .group }
-            if e.layoutParent?.kind == .button || e.layoutParent?.style.onTap != nil { return nil }
-            if accessibilityPressAction(for: e) != nil { return .button }
-            guard let text = accessibilityTextLinks(e) else { return .staticText }
-            parsedText = text.string
-            if text.links.isEmpty { return .staticText }
-            return singleLink(e, in: text) == nil ? .group : .link
+extension LoomAccessibilityRole {
+    var native: NSAccessibility.Role {
+        switch self {
         case .button: return .button
-        case .toggle: return .checkBox
-        case .slider, .stepSlider: return .slider
-        case .progress: return .progressIndicator
-        case .image: return !e.style.checkmark.isEmpty ? .checkBox : (e.style.accessibilityLabel.isEmpty ? nil : .image)
-        case .textField, .searchField, .tokenField: return .textField
-        case .segments: return .radioGroup
-        case .chart: return .image
-        case .chartPreview: return .slider
-        case .chartLegend: return .group
-        default: return e.style.onTap != nil || accessibilityPressAction(for: e) != nil ? .button : (runtime.hasAdjustables && e.style.onAccessibilityAdjust != nil ? .slider : nil)
+        case .checkBox: return .checkBox
+        case .radioButton: return .radioButton
+        case .staticText: return .staticText
+        case .link: return .link
+        case .image: return .image
+        case .slider: return .slider
+        case .levelIndicator: return .levelIndicator
+        case .progressIndicator: return .progressIndicator
+        case .group: return .group
+        case .row: return .row
+        case .menuItem: return .menuItem
+        case .tabGroup: return .tabGroup
+        case .textField: return .textField
+        case .radioGroup: return .radioGroup
         }
     }
+}
 
-    func text(of e: Element, parsed: NSString? = nil) -> String {
-        let raw: String
-        if !e.style.secretText.isEmpty {
-            raw = NSWorkspace.shared.isVoiceOverEnabled ? textSystem.secretText(for: e.style.secretText, format: e.style.secretFormat) ?? "" : ""
-        } else if let parsed {
-            raw = parsed as String
-        } else if let box = e.textLayout as? TextBox, box.key.host != nil {
-            raw = box.string as String
-        } else {
-            raw = TextSystem.hasMarkup(e) ? TextSystem.markup(e).string : e.style.text
+extension LoomAccessibilityValue {
+    var native: Any {
+        switch self {
+        case let .text(text): return text
+        case let .number(number): return NSNumber(value: number)
+        case let .state(isOn): return NSNumber(value: isOn ? 1 : 0)
         }
-        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+}
 
-    func label(for e: Element) -> String {
-        accessibilityInfo(for: e, prefix: "").label
-    }
+extension LoomView: LoomAccessibilityHost {
+    var readsSensitive: Bool { NSWorkspace.shared.isVoiceOverEnabled }
 
-    func accessibilityInfo(for e: Element, prefix: String) -> LoomAccessibilityInfo {
-        let enabled = !e.style.disabled
-        let explicitLabel = e.style.accessibilityLabel
-        let explicitHelp = e.style.accessibilityHelp.isEmpty ? nil : e.style.accessibilityHelp
-        var parsedText: NSString?
-        let role = accessibilityRole(for: e, parsedText: &parsedText) ?? .group
-        switch e.kind {
-        case .text:
-            if e.style.accessibilityRole == "staticTextValue" {
-                let value = e.style.accessibilityValue.asString ?? text(of: e, parsed: parsedText)
-                return LoomAccessibilityInfo(role: role, label: explicitLabel, value: value, help: explicitHelp, enabled: enabled)
-            }
-            let t = explicitLabel.isEmpty ? text(of: e, parsed: parsedText) : explicitLabel
-            return LoomAccessibilityInfo(role: role, label: t, value: role == .staticText ? t : nil, help: explicitHelp, enabled: enabled)
-        case .toggle:
-            return LoomAccessibilityInfo(role: role, label: explicitLabel, value: NSNumber(value: e.style.value != 0 ? 1 : 0), help: explicitHelp, enabled: enabled)
-        case .image where !e.style.checkmark.isEmpty:
-            return LoomAccessibilityInfo(role: LoomView.role(named: e.style.accessibilityRole) ?? .checkBox, label: explicitLabel, value: NSNumber(value: e.style.value != 0 ? 1 : 0), help: explicitHelp, enabled: enabled)
-        case .slider, .progress:
-            let explicitValue = e.style.accessibilityValue
-            return LoomAccessibilityInfo(role: role, label: explicitLabel, value: explicitValue != .null ? explicitValue.text : NSNumber(value: e.style.value), help: explicitHelp, enabled: enabled)
-        case .stepSlider:
-            let options = LoomStepOption.read(e.style.steps).options
-            let index = (e.renderObject as? StepSliderLayer)?.current ?? LoomStepSliderGeometry.index(of: e.style.value, count: options.count)
-            let label = explicitLabel.isEmpty ? [options.first?.label, options.last?.label].compactMap { $0 }.joined(separator: " \u{2013} ") : explicitLabel
-            return LoomAccessibilityInfo(role: role, label: label, value: options.indices.contains(index) ? options[index].label : nil, help: explicitHelp, enabled: enabled)
-        case .textField, .searchField:
-            return LoomAccessibilityInfo(role: role, label: explicitLabel.isEmpty ? e.style.placeholder : explicitLabel, value: e.style.secure ? nil : e.style.text, help: explicitHelp, enabled: enabled)
-        case .tokenField:
-            let titles = LoomTokenFieldControl.tokens(e.style.steps).map(\.title) + (e.style.text.isEmpty ? [] : [e.style.text])
-            return LoomAccessibilityInfo(role: role, label: explicitLabel.isEmpty ? e.style.placeholder : explicitLabel, value: titles.joined(separator: ", "), help: explicitHelp, enabled: enabled)
-        case .segments:
-            let titles = LoomSegmentOption.read(e.style.steps).map(\.title)
-            let i = Int(exactly: e.style.value.rounded(.towardZero)).flatMap { titles.indices.contains($0) ? $0 : nil }
-            return LoomAccessibilityInfo(role: role, label: explicitLabel, value: i.map { titles[$0] }, help: explicitHelp, enabled: enabled)
-        case .chart:
-            let opts = ChartOptions.parse(e.style.chartOptions)
-            let label = !explicitLabel.isEmpty ? explicitLabel : (!opts.title.isEmpty ? opts.title : "Chart")
-            let value: String
-            if !opts.error.isEmpty {
-                value = opts.error
-            } else if opts.loading {
-                value = "Loading"
-            } else if let l = e.renderObject as? ChartLayer {
-                value = "\(l.effectiveType.rawValue), \(l.data.series.count) series"
-            } else {
-                value = ChartType.parse(e.style.chartType).rawValue
-            }
-            return LoomAccessibilityInfo(role: role, label: label, value: value, help: explicitHelp, enabled: enabled)
-        case .chartPreview:
-            let r = (e.renderObject as? ChartPreviewLayer)?.range ?? ChartRange.parse(e.style.chartRange)
-            let lo = Int((r.lowerBound * 100).rounded())
-            let hi = Int((r.upperBound * 100).rounded())
-            return LoomAccessibilityInfo(role: role, label: explicitLabel.isEmpty ? "Chart range" : explicitLabel, value: "\(lo)%–\(hi)%", help: explicitHelp, enabled: enabled)
-        case .chartLegend:
-            let l = e.renderObject as? ChartLegendLayer
-            let active = l.map { layer in
-                layer.series.enumerated().compactMap { i, s in (i < layer.visibleMask.count && layer.visibleMask[i]) ? s.name : nil }.joined(separator: ", ")
-            } ?? ChartLegendLayout.titles(from: e.style.series).joined(separator: ", ")
-            return LoomAccessibilityInfo(role: role, label: explicitLabel.isEmpty ? "Chart series" : explicitLabel, value: active, help: explicitHelp, enabled: enabled)
-        default:
-            break
-        }
-        var parts: [String] = []
-        var help = ""
-        var state: (NSAccessibility.Role, Bool)?
-        func walk(_ x: Element) {
-            for c in x.children where !c.style.hidden && x.hostsChosenAlternative(c) {
-                let r = c.style.accessibilityRole
-                if r == "none" || (r == "sensitive" && !NSWorkspace.shared.isVoiceOverEnabled) { continue }
-                if state == nil, let cr = LoomView.role(named: r), LoomView.isState(cr) {
-                    state = (cr, c.style.accessibilityValue == .null && !c.style.checkmark.isEmpty ? c.style.value != 0 : c.style.accessibilityValue.isTruthy)
-                } else if state == nil, c.kind == .toggle || (c.kind == .image && !c.style.checkmark.isEmpty) {
-                    state = (.checkBox, c.style.value != 0)
-                }
-                if help.isEmpty { help = c.style.accessibilityHelp }
-                if !c.style.accessibilityLabel.isEmpty {
-                    parts.append(c.style.accessibilityLabel)
-                    continue
-                }
-                if c.kind == .text {
-                    let t = text(of: c)
-                    if !t.isEmpty { parts.append(t) }
-                    continue
-                }
-                walk(c)
-            }
-        }
-        walk(e)
-        let finalRole = LoomView.role(named: e.style.accessibilityRole) ?? state?.0 ?? role
-        var label = explicitLabel
-        var extras: [String] = []
-        if label.isEmpty {
-            label = parts.first ?? ""
-            extras = Array(parts.dropFirst())
-        }
-        let explicitValue = e.style.accessibilityValue
-        var value: Any?
-        if LoomView.isState(finalRole) {
-            let on = explicitValue != .null ? explicitValue.isTruthy : (state?.1 ?? false)
-            value = NSNumber(value: on ? 1 : 0)
-            let spoken = explicitValue.asString ?? extras.joined(separator: ", ")
-            if !spoken.isEmpty { label = label.isEmpty ? spoken : "\(label), \(spoken)" }
-        } else if explicitValue != .null {
-            let t = LoomView.trimmingChevron(explicitValue.text)
-            value = t.isEmpty ? nil : t
-        } else if !extras.isEmpty {
-            value = LoomView.trimmingChevron(extras.joined(separator: ", "))
-        }
-        label = LoomView.trimmingChevron(label)
-        if !prefix.isEmpty { label = "\(prefix), \(label)" }
-        return LoomAccessibilityInfo(role: finalRole, label: label, value: value, help: explicitHelp ?? (help.isEmpty ? nil : help), enabled: enabled)
-    }
+    func hasNativeView(_ e: Element) -> Bool { nativeView(for: e) != nil }
 
-    private typealias AccessibilityText = (string: NSString, links: [(range: NSRange, target: String)])
+    func offersTextActions(_ e: Element) -> Bool { textBox(e)?.actions.isEmpty == false && textActionHandler(e) != nil }
 
-    private func accessibilityTextLinks(_ e: Element) -> AccessibilityText? {
-        guard e.kind == .text else { return nil }
+    func styledText(_ e: Element) -> LoomAccessibilityText? {
         if let box = e.textLayout as? TextBox, box.key.host != nil { return (box.string, box.links) }
         guard TextSystem.hasMarkup(e) else { return nil }
         let markup = TextSystem.markup(e)
         return (markup.string as NSString, markup.links)
     }
 
-    func singleLink(_ e: Element) -> String? {
-        singleLink(e, in: accessibilityTextLinks(e))
-    }
+    func secretText(_ e: Element) -> String? { textSystem.secretText(for: e.style.secretText, format: e.style.secretFormat) }
 
-    private func singleLink(_ e: Element, in content: @autoclosure () -> AccessibilityText?) -> String? {
-        guard e.style.onTap == nil, let text = content(), text.links.count == 1, let link = text.links.first else { return nil }
-        let whole = text.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        let part = text.string.substring(with: link.range).trimmingCharacters(in: .whitespacesAndNewlines)
-        return !whole.isEmpty && part == whole ? link.target : nil
+    func shownControl(_ e: Element) -> LoomShownControl? {
+        switch e.renderObject {
+        case let layer as StepSliderLayer: return .step(layer.current)
+        case let layer as ChartLayer: return .chart(layer.effectiveType, seriesCount: layer.data.series.count)
+        case let layer as ChartPreviewLayer: return .chartPreview(layer.range, zoomed: layer.isPieZoomed)
+        case let layer as ChartLegendLayer: return .chartLegend(layer.series, visible: layer.visibleMask)
+        default: return nil
+        }
     }
+}
 
+extension LoomView {
     func linkChildren(of e: Element, parent: LoomAccessibilityElement) -> [Any]? {
         let actions = textActionAccessibilityChildren(of: e, parent: parent)
         guard let text = accessibilityTextLinks(e), !text.links.isEmpty, singleLink(e, in: text) == nil else { return actions.isEmpty ? nil : actions }
@@ -630,19 +497,16 @@ extension LoomView {
             } else if ancestor.kind == .scroll {
                 let frame = absoluteFrame(e)
                 let viewport = absoluteFrame(ancestor)
-                if frame.minY < viewport.minY {
-                    scroll(ancestor, by: frame.minY - viewport.minY)
-                } else if frame.maxY > viewport.maxY {
-                    scroll(ancestor, by: min(frame.maxY - viewport.maxY, frame.minY - viewport.minY))
+                let top = viewport.minY + ancestor.contentInsetTop, bottom = viewport.maxY - ancestor.contentInsetBottom
+                if frame.minY < top {
+                    scroll(ancestor, by: frame.minY - top)
+                } else if frame.maxY > bottom {
+                    scroll(ancestor, by: min(frame.maxY - bottom, frame.minY - top))
                 }
                 if !allScrollAncestors { return }
             }
             parent = ancestor.layoutParent
         }
-    }
-
-    func isAdjustable(_ e: Element) -> Bool {
-        runtime.hasAdjustables && e.style.onAccessibilityAdjust != nil && !e.style.disabled
     }
 
     func adjust(_ e: Element?, up: Bool) -> Bool {
@@ -654,19 +518,15 @@ extension LoomView {
 
     func step(_ e: Element?, up: Bool) -> Bool {
         if let e, e.kind == .stepSlider { return stepSlider(e, by: up ? 1 : -1) }
-        guard let e = e, e.kind == .slider, e.style.binding != nil || e.style.onChange != nil, !e.style.disabled else { return false }
+        guard let e = e, e.takesSliderSteps else { return false }
         let step = sliderStep(e)
         setSlider(e, max(e.style.minValue, min(e.style.maxValue, e.style.value + (up ? step : -step))))
+        updateNow()
         return true
     }
 
-    private func localizedAction(_ key: String, _ fallback: String) -> String {
-        let s = runtime.environment?.localized(key) ?? key
-        return s == key ? fallback : s
-    }
-
     func sliderActions(for e: Element) -> [NSAccessibilityCustomAction] {
-        guard e.kind == .slider, e.style.step != nil, e.style.binding != nil || e.style.onChange != nil, !e.style.disabled else { return [] }
+        guard e.takesSliderSteps, e.style.step != nil else { return [] }
         return [
             NSAccessibilityCustomAction(name: localizedAction("VoiceOver.Common.Up", "Up"), handler: { [weak self, weak e] in self?.step(e, up: true) ?? false }),
             NSAccessibilityCustomAction(name: localizedAction("VoiceOver.Common.Down", "Down"), handler: { [weak self, weak e] in self?.step(e, up: false) ?? false }),
@@ -687,81 +547,51 @@ extension LoomView {
     }
 
     func chartActions(for e: Element) -> [NSAccessibilityCustomAction] {
-        guard !e.style.disabled else { return [] }
-        if e.kind == .chartPreview {
-            if (e.renderObject as? ChartPreviewLayer)?.isPieZoomed == true {
-                return [(-1, "VoiceOver.Common.Previous", "Previous"), (1, "VoiceOver.Common.Next", "Next")].map { offset, key, fallback in
-                    NSAccessibilityCustomAction(name: localizedAction(key, fallback), handler: { [weak self, weak e] in
-                        guard let self, let e, let layer = e.renderObject as? ChartPreviewLayer,
-                              let next = layer.selectAdjacentPage(offset) else { return false }
-                        self.applyChartRange(e, next)
-                        return true
-                    })
-                }
-            }
-            return [
-                NSAccessibilityCustomAction(name: "Shorter Period", handler: { [weak self, weak e] in
-                    guard let self, let e, let l = e.renderObject as? ChartPreviewLayer else { return false }
-                    let r = l.range
-                    let span = max(l.options.minRange, (r.upperBound - r.lowerBound) * 0.7)
-                    let mid = (r.lowerBound + r.upperBound) * 0.5
-                    let lo = max(0, min(1 - span, mid - span * 0.5))
-                    let next = lo...(lo + span)
-                    l.setInteractiveRange(next)
-                    self.applyChartRange(e, next)
-                    return true
-                }),
-                NSAccessibilityCustomAction(name: "Longer Period", handler: { [weak self, weak e] in
-                    guard let self, let e, let l = e.renderObject as? ChartPreviewLayer else { return false }
-                    let r = l.range
-                    let span = min(1, (r.upperBound - r.lowerBound) / 0.7)
-                    let mid = (r.lowerBound + r.upperBound) * 0.5
-                    let lo = max(0, min(1 - span, mid - span * 0.5))
-                    let next = lo...(lo + span)
-                    l.setInteractiveRange(next)
-                    self.applyChartRange(e, next)
-                    return true
-                }),
-                NSAccessibilityCustomAction(name: "Reset Range", handler: { [weak self, weak e] in
-                    guard let self, let e, let l = e.renderObject as? ChartPreviewLayer else { return false }
-                    let next = 0.0...1.0
-                    l.setInteractiveRange(next)
-                    self.applyChartRange(e, next)
-                    return true
-                }),
-            ]
+        chartSteps(for: e).map { name, step in
+            NSAccessibilityCustomAction(name: name, handler: { [weak self, weak e] in
+                guard let self, let e else { return false }
+                return self.performChartStep(step, on: e)
+            })
         }
-        if e.kind == .chartLegend, let l = e.renderObject as? ChartLegendLayer {
-            return l.series.enumerated().map { idx, s in
-                NSAccessibilityCustomAction(name: s.name, handler: { [weak self, weak e] in
-                    guard let self, let e, let layer = e.renderObject as? ChartLegendLayer, let ids = layer.toggle(index: idx) else { return false }
-                    self.applyChartVisible(e, ids)
-                    return true
-                })
-            }
-        }
-        return []
     }
 
-    func namedActions(for e: Element) -> [NSAccessibilityCustomAction] {
-        guard let action = e.style.onAccessibilityAction, !e.style.disabled else { return [] }
-        let names = namedActionNames(for: e)
-        return names.enumerated().compactMap { index, name in
-            guard !name.isEmpty else { return nil }
-            return NSAccessibilityCustomAction(name: name, handler: { [weak self, weak e] in
-                guard let self, let e, !e.style.disabled, !e.style.hidden, e.style.onAccessibilityAction == action else { return false }
-                let currentNames = self.namedActionNames(for: e)
-                guard currentNames.indices.contains(index), currentNames[index] == name else { return false }
-                if self.wantsAccessibilityRowProxy(e), !self.isMountedAccessibilityRowProxy(e) { return false }
-                self.runtime.perform(action: action, on: e, arguments: [.int(index)])
+    private func performChartStep(_ step: LoomChartStep, on e: Element) -> Bool {
+        switch step {
+        case let .page(offset):
+            guard let next = (e.renderObject as? ChartPreviewLayer)?.selectAdjacentPage(offset) else { return false }
+            applyChartRange(e, next)
+        case let .period(period):
+            guard let layer = e.renderObject as? ChartPreviewLayer else { return false }
+            let next = period.range(from: layer.range, minRange: layer.options.minRange)
+            layer.setInteractiveRange(next)
+            applyChartRange(e, next)
+        case let .series(index):
+            guard let ids = (e.renderObject as? ChartLegendLayer)?.toggle(index: index) else { return false }
+            applyChartVisible(e, ids)
+        }
+        return true
+    }
+
+    func swipeActions(for e: Element) -> [NSAccessibilityCustomAction] {
+        guard let (row, options) = LoomSwipeAction.offered(to: e) else { return [] }
+        return options.map { option in
+            NSAccessibilityCustomAction(name: option.title, handler: { [weak self, weak row] in
+                guard let self, let row, self.isAttached(row), let action = LoomSwipeAction.action(for: option.id, of: row) else { return false }
+                self.runtime.perform(action: action, on: row, arguments: [.string(option.id)])
                 return true
             })
         }
     }
 
-    private func namedActionNames(for e: Element) -> [String] {
-        let names = e.style.accessibilityActions
-        return names.isEmpty ? [e.style.accessibilityAction] : names
+    func namedActions(for e: Element) -> [NSAccessibilityCustomAction] {
+        LoomNamedAction.offered(by: e).map { named in
+            NSAccessibilityCustomAction(name: named.name, handler: { [weak self, weak e] in
+                guard let self, let e, named.isOffered(by: e) else { return false }
+                if self.wantsAccessibilityRowProxy(e), !self.isMountedAccessibilityRowProxy(e) { return false }
+                self.runtime.perform(action: named.action, on: e, arguments: [.int(named.index)])
+                return true
+            })
+        }
     }
 
     public override func accessibilityChildren() -> [Any]? {
@@ -870,7 +700,7 @@ extension LoomView {
                     out.append(native)
                     return
                 }
-                if e.kind.isScroll, !e.isPager, e.style.accessibilityRole.isEmpty, LoomAccessibilityElement.maximumScrollOffset(e) > 0 {
+                if e.kind.isScroll, !e.isPager, e.style.accessibilityRole.isEmpty, e.furthestScrollOffset > 0 {
                     let id = ObjectIdentifier(e)
                     let ax: LoomAccessibilityElement
                     if let cached = accessibilityElements[id], cached.element === e, cached.scrollArea { ax = cached } else { ax = LoomAccessibilityElement() }
@@ -915,7 +745,7 @@ extension LoomView {
                         ax.setAccessibilityParent(accessibleParent)
                     }
                     ax.prefix = ""
-                    let exposesChildren = LoomView.hasAccessibilityChildren(role: e.style.accessibilityRole) && !ax.isVirtualRowProxy
+                    let exposesChildren = LoomAccessibilityRole.exposesChildren(named: e.style.accessibilityRole) && !ax.isVirtualRowProxy
                     ax.groupChildren = exposesChildren ? collect(e.children, parent: ax) : nil
                     if role != .staticText && role != .link && role != .group { leaves.append((ax, out.count)) }
                     out.append(ax)
@@ -1079,5 +909,23 @@ extension LoomView {
 
     public override func isAccessibilityElement() -> Bool {
         hostAccessibilityIsElement?() ?? (documentTextInput != nil || activeHostedAccessibilityList != nil)
+    }
+}
+
+extension LoomView {
+    func announceBusyDone() {
+        if window?.attachedSheet != nil { return }
+        if let key = NSApp.keyWindow, key !== window { return }
+        announceBusy(LoomView.busyDoneText)
+    }
+
+    func announceBusy(_ text: String) {
+        if let busyAnnouncer {
+            busyAnnouncer(text)
+            return
+        }
+        guard NSWorkspace.shared.isVoiceOverEnabled else { return }
+        NSAccessibility.post(element: window ?? NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
     }
 }
