@@ -117,6 +117,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn path_bounds_matches_the_joined_point_box() {
+        let mut path = vec![0u8; 56];
+        path[0..4].copy_from_slice(&0u32.to_le_bytes());
+        path[4..8].copy_from_slice(&10f32.to_bits().to_le_bytes());
+        path[8..12].copy_from_slice(&20f32.to_bits().to_le_bytes());
+        path[28..32].copy_from_slice(&2u32.to_le_bytes());
+        path[32..36].copy_from_slice(&30f32.to_bits().to_le_bytes());
+        path[36..40].copy_from_slice(&40f32.to_bits().to_le_bytes());
+        path[40..44].copy_from_slice(&50f32.to_bits().to_le_bytes());
+        path[44..48].copy_from_slice(&60f32.to_bits().to_le_bytes());
+        let p = [0u8; 64];
+        assert_eq!(word(&p, 16), 0);
+        let path: Rc<[u8]> = path.into();
+        let item = Record {
+            path: Some(&path),
+            ..Record::leaf(6, &p)
+        };
+        let bounds = path_bounds(&item);
+        let expected = rect(9., 19., 42., 42.);
+        assert_eq!(bounds.left().0, expected.left().0);
+        assert_eq!(bounds.top().0, expected.top().0);
+        assert_eq!(bounds.right().0, expected.right().0);
+        assert_eq!(bounds.bottom().0, expected.bottom().0);
+        let empty_path: Rc<[u8]> = Rc::from(&[][..]);
+        let empty = Record {
+            path: Some(&empty_path),
+            ..Record::leaf(6, &p)
+        };
+        let none = path_bounds(&empty);
+        let default = Rect::default();
+        assert_eq!(none.left().0, default.left().0);
+        assert_eq!(none.top().0, default.top().0);
+        assert_eq!(none.right().0, default.right().0);
+        assert_eq!(none.bottom().0, default.bottom().0);
+    }
+
+    #[test]
     fn a_turned_group_measures_its_shadow_where_it_is_cast() {
         let shadow: Vec<u8> = [100f32.to_bits(), 0, 2f32.to_bits(), 0xff, 0].iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut quad = vec![0; 64];

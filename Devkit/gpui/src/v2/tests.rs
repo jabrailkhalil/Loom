@@ -1228,41 +1228,6 @@ fn group_opacity_fades_a_bordered_fill_as_one_picture() {
 }
 
 #[test]
-fn path_bounds_matches_the_joined_point_box() {
-    let mut path = vec![0u8; 56];
-    path[0..4].copy_from_slice(&0u32.to_le_bytes());
-    path[4..8].copy_from_slice(&10f32.to_bits().to_le_bytes());
-    path[8..12].copy_from_slice(&20f32.to_bits().to_le_bytes());
-    path[28..32].copy_from_slice(&2u32.to_le_bytes());
-    path[32..36].copy_from_slice(&30f32.to_bits().to_le_bytes());
-    path[36..40].copy_from_slice(&40f32.to_bits().to_le_bytes());
-    path[40..44].copy_from_slice(&50f32.to_bits().to_le_bytes());
-    path[44..48].copy_from_slice(&60f32.to_bits().to_le_bytes());
-    let p = [0u8; 64];
-    assert_eq!(word(&p, 16), 0);
-    let item = Record {
-        path: Some(&path),
-        ..Record::leaf(6, &p)
-    };
-    let bounds = path_bounds(&item);
-    let expected = rect(9., 19., 42., 42.);
-    assert_eq!(bounds.left().0, expected.left().0);
-    assert_eq!(bounds.top().0, expected.top().0);
-    assert_eq!(bounds.right().0, expected.right().0);
-    assert_eq!(bounds.bottom().0, expected.bottom().0);
-    let empty = Record {
-        path: Some(&[][..]),
-        ..Record::leaf(6, &p)
-    };
-    let none = path_bounds(&empty);
-    let default = Rect::default();
-    assert_eq!(none.left().0, default.left().0);
-    assert_eq!(none.top().0, default.top().0);
-    assert_eq!(none.right().0, default.right().0);
-    assert_eq!(none.bottom().0, default.bottom().0);
-}
-
-#[test]
 fn nested_changing_groups_share_leveled_scratch_pages() {
     // A mask inside a rotation inside a fading group, all changing each frame.
     let frame = |step: u32| {
