@@ -1,0 +1,50 @@
+diff --git a/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift b/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift
+index a907d3a3..c8bd82d3 100644
+--- a/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift
++++ b/Devkit/desktop/Tests/LoomDesktopTests/FieldTests.swift
+@@ -587,6 +587,19 @@ final class FieldTests: XCTestCase {
+         }
+     }
+ 
++    func testEditingDirectionFollowsHardBreaksInBoundText() throws {
++        let (screen, field) = try noteScreen("", ".lineLimit(4)")
++        let element = try XCTUnwrap(field.element)
++        let block = Field.block(element, screen.type, width: 280, text: "abc\r\n\u{05D0}\u{05D1}\u{2029}def")
++        XCTAssertEqual(block.lines, 3)
++        XCTAssertEqual(block.start(1), 5)
++        XCTAssertEqual(block.start(2), 12)
++        XCTAssertFalse(block.isRightToLeft(0))
++        XCTAssertTrue(block.isRightToLeft(1))
++        XCTAssertGreaterThan(block.lead(1, width: 280, align: .start), 140)
++        XCTAssertFalse(block.isRightToLeft(2))
++    }
++
+     func testAParagraphStartsAtTheEdgeOfItsLanguageAndTheArrowsFollowIt() throws {
+         try startTextSystem()
+         let document = try LoomCompiler.compile("state note = \"\"\nVStack { TextField(\"Note\", text: $note).lineLimit(4).background(.surface).id(\"note\").frame(width: 160) }")
+diff --git a/Tests/LoomTests/TextDirectionTests.swift b/Tests/LoomTests/TextDirectionTests.swift
+index 422402e9..8d1f9155 100644
+--- a/Tests/LoomTests/TextDirectionTests.swift
++++ b/Tests/LoomTests/TextDirectionTests.swift
+@@ -34,6 +34,21 @@ final class TextDirectionTests: XCTestCase {
+         XCTAssertFalse(LoomTextDirection.isRightToLeft("\u{0661}\u{0662} more"))
+     }
+ 
++    func testEditingLinesStartNewParagraphsAtHardBreaks() {
++        for separator in ["\n", "\r\n", "\r", "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}"] {
++            let first = "a\u{1F600}" + separator
++            let second = "\u{05D0} b" + separator
++            let starts = [0, first.utf8.count, first.utf8.count + 3, first.utf8.count + second.utf8.count]
++            XCTAssertEqual(LoomTextDirection.lines(first + second + "c", starts: starts),
++                           [false, true, true, false], separator.debugDescription)
++        }
++    }
++
++    func testEmptyAndNeutralEditingParagraphsInheritDirection() {
++        let text = "\u{05D0}\r\n\r\n12\u{2029}abc\n"
++        XCTAssertEqual(LoomTextDirection.lines(text, starts: [0, 4, 6, 11, 15]), [true, true, true, false, false])
++    }
++
+     func testTextPastTheLimitIsLeftToRight() throws {
+         XCTAssertEqual(try rightToLeft(String(repeating: "\u{05D0}", count: 4096)), true)
+         XCTAssertEqual(try rightToLeft(String(repeating: "\u{05D0}", count: 4097)), false)

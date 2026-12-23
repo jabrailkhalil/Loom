@@ -1,0 +1,40 @@
+diff --git a/Devkit/desktop/Sources/LoomDesktop/Access.swift b/Devkit/desktop/Sources/LoomDesktop/Access.swift
+index 7cfa412d..fe02f73e 100644
+--- a/Devkit/desktop/Sources/LoomDesktop/Access.swift
++++ b/Devkit/desktop/Sources/LoomDesktop/Access.swift
+@@ -83,15 +83,32 @@ struct Access {
+             return node
+         }
+ 
+-        func send() {
++        private var reportedFrame: CGRect {
++            guard let screen else { return .zero }
++            var visible = frame
++            var owner: Screen? = screen
++            while let current = owner {
++                visible = visible.intersection(current.placement.bounds(CGRect(origin: .zero, size: current.size)))
++                guard !visible.isNull, !visible.isEmpty else { return .zero }
++                owner = current.parent
++            }
++            return element.style.accessibilityUnclippedFrame && screen.runtime.trust == .app ? frame : visible
++        }
++
++        var hostNode: LoomAccessNode {
++            let frame = reportedFrame
+             var flags = allowed.rawValue
+             if !enabled { flags |= 1 }
+             if let on { flags |= on ? 6 : 2 }
+             if let selected { flags |= selected ? 24 : 8 }
+             if range != nil { flags |= 1 << 8 }
+             if focused { flags |= 1 << 10 }
+-            loom_access_node(id, part, LoomAccessNode(x: Float(frame.minX), y: Float(frame.minY), w: Float(frame.width), h: Float(frame.height), role: role.rawValue, flags: flags,
+-                                                      value: range?.value ?? 0, low: range?.low ?? 0, high: range?.high ?? 0), Self.clean(label), Self.clean(value), Self.clean(help))
++            return LoomAccessNode(x: Float(frame.minX), y: Float(frame.minY), w: Float(frame.width), h: Float(frame.height), role: role.rawValue, flags: flags,
++                                  value: range?.value ?? 0, low: range?.low ?? 0, high: range?.high ?? 0)
++        }
++
++        func send() {
++            loom_access_node(id, part, hostNode, Self.clean(label), Self.clean(value), Self.clean(help))
+             for name in names { loom_access_action(Self.clean(name)) }
+         }
+ 

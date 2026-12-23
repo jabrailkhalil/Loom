@@ -1,0 +1,56 @@
+name: Loom portable regression controls
+on:
+  push:
+    branches: [verify/loom-parallel]
+permissions:
+  contents: read
+jobs:
+  checks:
+    name: Linux Swift 6.2 · ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [portable, desktop]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Loom
+          ref: bbc247ccec74edce5613b1c3aea526d4c6e92928
+          path: source
+          persist-credentials: false
+      - name: Install Swift signing keys
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        with:
+          swift-version: '6.2.3'
+      - run: swift --version
+      - name: Check direction tests on base and candidate
+        if: matrix.suite == 'portable'
+        run: bash verify.sh core
+      - name: Check the Foundation bridge on base and candidate
+        if: "!cancelled() && matrix.suite == 'portable'"
+        run: bash verify.sh geometry PortableGeometryTests testFoundationBridgePreservesOriginAndSignedSize
+      - name: Build the headless desktop host
+        if: matrix.suite == 'desktop'
+        shell: bash
+        working-directory: source/Devkit/gpui
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config
+          lib=$(cargo rustc --locked --lib --crate-type cdylib --features capture --message-format=json-render-diagnostics -- -C link-arg=-Wl,-soname,libloom_gpui.so | python3 ../desktop/package-library.py libloom_gpui.so)
+          echo "LOOM_HOST_LIBRARY=$lib" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+      - name: Check bound field layout on base and candidate
+        if: matrix.suite == 'desktop'
+        run: bash verify.sh desktop
+      - name: Check AccessKit export on base and candidate
+        if: "!cancelled() && matrix.suite == 'desktop' && env.LOOM_HOST_LIBRARY != ''"
+        run: bash verify.sh access

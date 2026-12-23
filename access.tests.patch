@@ -1,0 +1,69 @@
+diff --git a/Devkit/desktop/Tests/LoomDesktopTests/AccessTests.swift b/Devkit/desktop/Tests/LoomDesktopTests/AccessTests.swift
+index 89cab82f..1875923c 100644
+--- a/Devkit/desktop/Tests/LoomDesktopTests/AccessTests.swift
++++ b/Devkit/desktop/Tests/LoomDesktopTests/AccessTests.swift
+@@ -320,6 +320,64 @@ final class AccessTests: XCTestCase {
+         XCTAssertEqual(events, ["menu 0"])
+     }
+ 
++    private func hostFrame(_ node: Access.Node) -> CGRect {
++        let host = node.hostNode
++        return CGRect(x: CGFloat(host.x), y: CGFloat(host.y), width: CGFloat(host.w), height: CGFloat(host.h))
++    }
++
++    func testAccessKitClipsPartialFramesUnlessTheAppAsksForTheWholeFrame() throws {
++        let screen = try open("""
++        ZStack(alignment: .topLeading) {
++            Rect().frame(width: 80, height: 40).offset(x: -20, y: 180).accessibility("Default", role: "button")
++            Rect().frame(width: 80, height: 40).offset(x: 260, y: -10).accessibility("Whole", role: "button", unclippedFrame: true)
++        }.frame(width: 300, height: 200)
++        """)
++        let nodes = screen.accessNodes()
++        let clipped = try XCTUnwrap(nodes.first { $0.label == "Default" })
++        let whole = try XCTUnwrap(nodes.first { $0.label == "Whole" })
++        XCTAssertEqual(clipped.frame, CGRect(x: -20, y: 180, width: 80, height: 40))
++        XCTAssertEqual(hostFrame(clipped), CGRect(x: 0, y: 180, width: 60, height: 20))
++        XCTAssertEqual(hostFrame(whole), CGRect(x: 260, y: -10, width: 80, height: 40))
++        screen.runtime.trust = .user
++        XCTAssertEqual(hostFrame(whole), CGRect(x: 260, y: 0, width: 40, height: 30))
++        screen.runtime.trust = .untrusted
++        XCTAssertEqual(hostFrame(whole), CGRect(x: 260, y: 0, width: 40, height: 30))
++    }
++
++    func testAccessKitClipsAnEmbeddedViewToItsScreenAndTheWindow() throws {
++        let window = try open("""
++        ZStack(alignment: .topLeading) {
++            Media("screen:child").frame(width: 100, height: 60).offset(x: 230, y: 40)
++        }.frame(width: 300, height: 200)
++        """)
++        let child = try open("""
++        Rect().frame(width: 100, height: 60).offset(y: -20).accessibility("Child", role: "button")
++        """)
++        window.embedded = { $0 == "screen:child" ? child : nil }
++        window.frame(size, scale: 2, time: 0)
++        let node = try XCTUnwrap(window.accessNodes().first { $0.label == "Child" })
++        XCTAssertEqual(node.frame, CGRect(x: 230, y: 20, width: 100, height: 60))
++        XCTAssertEqual(hostFrame(node), CGRect(x: 230, y: 40, width: 70, height: 40))
++    }
++
++    func testAccessKitKeepsAnOffscreenViewReachableWithoutReportingItsFrame() throws {
++        let screen = try open("""
++        ScrollView { VStack(spacing: 0) {
++            Rect().frame(width: 10, height: 500)
++            Text("Row").frame(width: 80, height: 40).accessibility(unclippedFrame: true)
++        } }
++        """)
++        func row() throws -> Access.Node { try XCTUnwrap(screen.accessNodes().first { $0.label == "Row" }) }
++        let before = try row()
++        XCTAssertGreaterThan(before.frame.minY, size.height)
++        XCTAssertEqual(hostFrame(before), .zero)
++        XCTAssertTrue(before.allowed.contains(.reveal))
++        try perform(screen, "Row", .reveal)
++        let after = try row()
++        XCTAssertEqual(hostFrame(after), after.frame)
++        XCTAssertEqual(hostFrame(after).height, 40)
++    }
++
+     func testRevealScrollsToTheView() throws {
+         let screen = try open("""
+         ScrollView { VStack { Rect().frame(width: 10, height: 500); Text("Row").frame(width: 80, height: 40); Rect().frame(width: 10, height: 500) } }

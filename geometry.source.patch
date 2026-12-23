@@ -1,0 +1,80 @@
+diff --git a/Sources/LoomCore/ChartLegendChipLayout.swift b/Sources/LoomCore/ChartLegendChipLayout.swift
+index 4649e6be..6e370244 100644
+--- a/Sources/LoomCore/ChartLegendChipLayout.swift
++++ b/Sources/LoomCore/ChartLegendChipLayout.swift
+@@ -40,10 +40,8 @@ public enum ChartLegendChipLayout {
+ 
+     public static func chipStyle(width: CGFloat, height: CGFloat, isGlass: Bool, active: Bool) -> ChipStyle {
+         let style = ChartLegendChip.geometry(width: width, height: height, glass: isGlass, active: active)
+-        let frame = style.sheen.frame
+         return ChipStyle(cornerRadius: style.cornerRadius, borderWidth: style.borderWidth, showsSheen: style.showsSheen,
+-                         sheenFrame: LoomRect(x: frame.origin.x, y: frame.origin.y, width: frame.size.width, height: frame.size.height),
+-                         sheenCornerRadius: style.sheen.cornerRadius)
++                         sheenFrame: LoomRect(style.sheen.frame), sheenCornerRadius: style.sheen.cornerRadius)
+     }
+ 
+     public static func labelFrame(chipWidth: CGFloat, chipHeight: CGFloat, labelWidth: CGFloat, labelHeight: CGFloat) -> LoomRect {
+diff --git a/Sources/LoomCoreAnimation/Layers.swift b/Sources/LoomCoreAnimation/Layers.swift
+index b5eeaa6f..faaa11d7 100644
+--- a/Sources/LoomCoreAnimation/Layers.swift
++++ b/Sources/LoomCoreAnimation/Layers.swift
+@@ -91,7 +91,6 @@ public struct LoomAnimationTransaction: Sendable {
+     }
+ }
+ 
+-#if canImport(CoreGraphics)
+ public extension LoomLinearGradient {
+     @_disfavoredOverload
+     init(start: CGPoint, end: CGPoint, colors: Palette) {
+@@ -112,4 +111,3 @@ public extension LoomStrokeLayer {
+         self.init(bounds: LoomRect(bounds), stroke: stroke, end: end, replicas: replicas)
+     }
+ }
+-#endif
+diff --git a/Sources/LoomGeometry/CoreGraphicsBridge.swift b/Sources/LoomGeometry/CoreGraphicsBridge.swift
+index 4a48ea59..df574d7c 100644
+--- a/Sources/LoomGeometry/CoreGraphicsBridge.swift
++++ b/Sources/LoomGeometry/CoreGraphicsBridge.swift
+@@ -1,6 +1,7 @@
+ import Foundation
+ #if canImport(CoreGraphics)
+ @_exported import CoreGraphics
++#endif
+ 
+ public extension LoomPoint {
+     @inlinable init(_ value: CGPoint) { self.init(x: value.x, y: value.y) }
+@@ -17,6 +18,7 @@ public extension LoomRect {
+     @inlinable var cgRect: CGRect { CGRect(origin: origin.cgPoint, size: size.cgSize) }
+ }
+ 
++#if canImport(CoreGraphics)
+ public extension LoomTransform {
+     @inlinable init(_ value: CGAffineTransform) {
+         self.init(a: value.a, b: value.b, c: value.c, d: value.d, tx: value.tx, ty: value.ty)
+@@ -77,23 +79,19 @@ public typealias CGAffineTransform = LoomTransform
+ 
+ public extension CGPoint {
+     @inlinable func applying(_ t: LoomTransform) -> CGPoint {
+-        let point = LoomPoint(x: x, y: y).applying(t)
+-        return CGPoint(x: point.x, y: point.y)
++        LoomPoint(self).applying(t).cgPoint
+     }
+ }
+ 
+ public extension CGSize {
+     @inlinable func applying(_ t: LoomTransform) -> CGSize {
+-        let size = LoomSize(width: width, height: height).applying(t)
+-        return CGSize(width: size.width, height: size.height)
++        LoomSize(self).applying(t).cgSize
+     }
+ }
+ 
+ public extension CGRect {
+     @inlinable func applying(_ t: LoomTransform) -> CGRect {
+-        if t.isIdentity || isNull { return self }
+-        let rect = LoomRect(x: origin.x, y: origin.y, width: size.width, height: size.height).applying(t)
+-        return CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
++        LoomRect(self).applying(t).cgRect
+     }
+ }
+ #endif
