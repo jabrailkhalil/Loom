@@ -1228,6 +1228,45 @@ fn group_opacity_fades_a_bordered_fill_as_one_picture() {
 }
 
 #[test]
+fn diagonal_multistop_gradient_rows_render_stop_colors() {
+    let mut list = List::new();
+    list.push(
+        4,
+        &[
+            F(0.),
+            F(0.),
+            F(24.),
+            F(24.),
+            0,
+            0,
+            0,
+            0,
+            F(0.),
+            F(0.),
+            F(1.),
+            F(1.),
+            4,
+            F(0.),
+            RED,
+            F(0.4),
+            RED,
+            F(0.6),
+            BLUE,
+            F(1.),
+            BLUE,
+        ],
+    );
+    let frame = list.finish();
+    let pixels = surface(32, 32).read(&frame).unwrap();
+    let at = |x, y, rgba| check(&pixels, 32, x, y, rgba);
+    at(1, 1, [255, 0, 0, 255]);
+    at(4, 4, [255, 0, 0, 255]);
+    at(19, 19, [0, 0, 255, 255]);
+    at(22, 22, [0, 0, 255, 255]);
+    at(28, 28, [0; 4]);
+}
+
+#[test]
 fn nested_changing_groups_share_leveled_scratch_pages() {
     // A mask inside a rotation inside a fading group, all changing each frame.
     let frame = |step: u32| {

@@ -105,9 +105,10 @@ impl State {
                     gradient,
                 );
             } else {
+                let scale = len * len / dx;
                 for row in min_y..max_y {
                     let origin = ox - (row as f32 + 0.5 - oy) * dy / dx;
-                    let (x, width) = span(origin, len * len / dx, self.clip.right().0);
+                    let (x, width) = span(origin, scale, self.clip.right().0);
                     if width > 0. {
                         paint(scene, rect(x, row as f32, width, 1.), gradient)
                     }
