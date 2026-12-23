@@ -45,7 +45,10 @@ fn path_bounds(item: &Record) -> Rect {
     } else {
         0.
     };
-    let mut bounds = Rect::default();
+    let mut left = f32::INFINITY;
+    let mut top = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
     for cmd in item.path.unwrap().as_chunks::<28>().0 {
         let n = match word(cmd, 0) {
             0 | 1 => 1,
@@ -55,9 +58,17 @@ fn path_bounds(item: &Record) -> Rect {
         };
         for j in 0..n {
             let [x, y] = floats(cmd, 4 + 8 * j);
-            bounds = bounds.join(&rect(x - 1., y - 1., 2., 2.));
+            left = left.min(x - 1.);
+            top = top.min(y - 1.);
+            right = right.max((x - 1.) + 2.);
+            bottom = bottom.max((y - 1.) + 2.);
         }
     }
+    let bounds = if left <= right && top <= bottom {
+        rect(left, top, right - left, bottom - top)
+    } else {
+        Rect::default()
+    };
     bounds.dilate(Px(margin))
 }
 
