@@ -1,0 +1,40 @@
+diff --git a/Tests/LoomTests/LibraryStandardHelpersTests.swift b/Tests/LoomTests/LibraryStandardHelpersTests.swift
+index 9aad97b2..5344c93f 100644
+--- a/Tests/LoomTests/LibraryStandardHelpersTests.swift
++++ b/Tests/LoomTests/LibraryStandardHelpersTests.swift
+@@ -307,7 +307,6 @@ final class LibraryStandardHelpersTests: XCTestCase {
+             func formatter(_ time: DateFormatter.Style) -> DateFormatter {
+                 let f = DateFormatter()
+                 f.locale = Locale(identifier: locale)
+-                f.timeZone = zone
+                 f.dateStyle = .medium
+                 f.timeStyle = time
+                 return f
+@@ -315,6 +314,9 @@ final class LibraryStandardHelpersTests: XCTestCase {
+             let full = formatter(.short), day = formatter(.none)
+             let shown = [1_793_332_800, 1_793_419_200, 1_793_505_600, 1_793_595_600, 1_793_682_000].map { seconds -> String in
+                 let date = Date(timeIntervalSince1970: seconds)
++                let clockZone = LoomLocaleFormatters.formatterZone(zone, at: date)
++                full.timeZone = clockZone
++                day.timeZone = clockZone
+                 return LoomStandardLibrary.namingNearDay(date, writtenAs: day.string(from: date), in: full.string(from: date), now: now, locale: full.locale, timeZone: zone)
+             }
+             XCTAssertEqual(shown, expected, locale)
+@@ -336,7 +338,6 @@ final class LibraryStandardHelpersTests: XCTestCase {
+             func formatter(_ time: DateFormatter.Style) -> DateFormatter {
+                 let f = DateFormatter()
+                 f.locale = Locale(identifier: "en_US")
+-                f.timeZone = zone
+                 f.dateStyle = .medium
+                 f.timeStyle = time
+                 return f
+@@ -345,6 +346,9 @@ final class LibraryStandardHelpersTests: XCTestCase {
+             func shown(_ offset: Int, now: Int) throws -> String {
+                 let date = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: month, day: day + offset, hour: 15)))
+                 let clock = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: month, day: day + now, hour: 18)))
++                let clockZone = LoomLocaleFormatters.formatterZone(zone, at: date)
++                full.timeZone = clockZone
++                written.timeZone = clockZone
+                 return LoomStandardLibrary.namingNearDay(date, writtenAs: written.string(from: date), in: full.string(from: date), now: clock, locale: full.locale, timeZone: zone)
+             }
+             XCTAssertTrue(try shown(0, now: 0).hasPrefix("Today"), name)

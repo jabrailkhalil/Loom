@@ -1,0 +1,87 @@
+name: Windows near-day regression
+on:
+  push:
+    branches: [verify/windows-near-day]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04]
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash
+    env:
+      MSYS2_ARG_CONV_EXCL: "/STACK:"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 8d222f842f84e5244db76cdcdea18018fcd546bf
+          path: source
+          persist-credentials: false
+      - name: Confirm patch inputs
+        working-directory: source
+        run: git -C .. show HEAD:near-day.patch | git apply --cached --check -
+      - uses: compnerd/gha-setup-swift@main
+        if: runner.os == 'Windows'
+        with:
+          swift-version: 'swift-6.2.3-release'
+          swift-build: '6.2.3-RELEASE'
+      - name: Import Swift signing keys
+        if: runner.os == 'Linux'
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.2.3'
+      - name: Check formatter behavior in independent processes
+        if: runner.os == 'Windows'
+        run: |
+          swiftc probe.swift -o probe.exe
+          python probe.py
+      - name: Reproduce on clean Windows
+        if: "!cancelled() && runner.os == 'Windows'"
+        working-directory: source
+        run: |
+          git diff HEAD --exit-code
+          name=testDateTimeNamesTheDaysAroundAClockChangeThatSkipsMidnight
+          if swift test -Xlinker /STACK:8388608 --filter "LibraryStandardHelpersTests.$name" > ../baseline.log 2>&1; then
+            tail -40 ../baseline.log
+            exit 1
+          fi
+          tail -40 ../baseline.log
+          grep -F "$name' started" ../baseline.log
+          if grep -F "$name' passed" ../baseline.log; then exit 1; fi
+          if grep -F "$name' failed" ../baseline.log; then exit 1; fi
+      - name: Check clean Linux
+        if: runner.os == 'Linux'
+        working-directory: source
+        run: |
+          git diff HEAD --exit-code
+          swift test --filter LibraryStandardHelpersTests | tee ../baseline.log
+          grep -F "testDateTimeNamesTheDaysAroundAClockChangeThatSkipsMidnight' passed" ../baseline.log
+      - name: Check all standard library helper tests
+        if: "!cancelled()"
+        working-directory: source
+        run: |
+          git -C .. show HEAD:near-day.patch | git apply --cached -
+          git restore --worktree -- Tests/LoomTests/LibraryStandardHelpersTests.swift
+          git diff --exit-code
+          test "$(git diff --cached --abbrev=8 | git hash-object --stdin)" = "$(git -C .. rev-parse HEAD:near-day.patch)"
+          git diff --cached --check
+          git diff --cached | bash scripts/unsafe-diff.sh -
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            swift test -Xlinker /STACK:8388608 --filter LibraryStandardHelpersTests | tee ../after.log
+          else
+            swift test --filter LibraryStandardHelpersTests | tee ../after.log
+          fi
+          grep -F "testDateTimeNamesTheDaysAroundAClockChangeThatSkipsMidnight' passed" ../after.log
+          grep -F "testDateTimeNamesTheDaysAroundToday' passed" ../after.log
