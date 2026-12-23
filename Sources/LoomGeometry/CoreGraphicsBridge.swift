@@ -1,6 +1,7 @@
 import Foundation
 #if canImport(CoreGraphics)
 @_exported import CoreGraphics
+#endif
 
 public extension LoomPoint {
     @inlinable init(_ value: CGPoint) { self.init(x: value.x, y: value.y) }
@@ -17,6 +18,7 @@ public extension LoomRect {
     @inlinable var cgRect: CGRect { CGRect(origin: origin.cgPoint, size: size.cgSize) }
 }
 
+#if canImport(CoreGraphics)
 public extension LoomTransform {
     @inlinable init(_ value: CGAffineTransform) {
         self.init(a: value.a, b: value.b, c: value.c, d: value.d, tx: value.tx, ty: value.ty)
@@ -77,23 +79,19 @@ public typealias CGAffineTransform = LoomTransform
 
 public extension CGPoint {
     @inlinable func applying(_ t: LoomTransform) -> CGPoint {
-        let point = LoomPoint(x: x, y: y).applying(t)
-        return CGPoint(x: point.x, y: point.y)
+        LoomPoint(self).applying(t).cgPoint
     }
 }
 
 public extension CGSize {
     @inlinable func applying(_ t: LoomTransform) -> CGSize {
-        let size = LoomSize(width: width, height: height).applying(t)
-        return CGSize(width: size.width, height: size.height)
+        LoomSize(self).applying(t).cgSize
     }
 }
 
 public extension CGRect {
     @inlinable func applying(_ t: LoomTransform) -> CGRect {
-        if t.isIdentity || isNull { return self }
-        let rect = LoomRect(x: origin.x, y: origin.y, width: size.width, height: size.height).applying(t)
-        return CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height)
+        LoomRect(self).applying(t).cgRect
     }
 }
 #endif

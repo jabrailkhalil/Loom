@@ -40,10 +40,8 @@ public enum ChartLegendChipLayout {
 
     public static func chipStyle(width: CGFloat, height: CGFloat, isGlass: Bool, active: Bool) -> ChipStyle {
         let style = ChartLegendChip.geometry(width: width, height: height, glass: isGlass, active: active)
-        let frame = style.sheen.frame
         return ChipStyle(cornerRadius: style.cornerRadius, borderWidth: style.borderWidth, showsSheen: style.showsSheen,
-                         sheenFrame: LoomRect(x: frame.origin.x, y: frame.origin.y, width: frame.size.width, height: frame.size.height),
-                         sheenCornerRadius: style.sheen.cornerRadius)
+                         sheenFrame: LoomRect(style.sheen.frame), sheenCornerRadius: style.sheen.cornerRadius)
     }
 
     public static func labelFrame(chipWidth: CGFloat, chipHeight: CGFloat, labelWidth: CGFloat, labelHeight: CGFloat) -> LoomRect {
