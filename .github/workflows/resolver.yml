@@ -1,0 +1,64 @@
+name: Check the directory timestamp used by the override test
+on:
+  push:
+    branches: [validation/loom-resolver-compiled-8c2a6c99]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          path: loom
+          ref: 8c2a6c998ea0bcdbfd439a189016996a6ad5861a
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Observe directory metadata after insert, replace and removal
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift --version
+          swiftc stamp.swift -o stamp.exe
+          ./stamp.exe | tee probe.log
+          grep -F 'STAMPS changed=' probe.log
+      - name: Reproduce only the resolver test on unmodified main
+        shell: bash
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "8c2a6c998ea0bcdbfd439a189016996a6ad5861a"
+          if MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 --filter ScreenResolverTests.testAChangedModuleReachesTheScreensThatImportIt > ../baseline.log 2>&1; then
+            echo "Baseline passed; no failure to fix"
+            exit 1
+          fi
+          tail -20 ../baseline.log
+          grep -F 'ScreenResolverTests.testAChangedModuleReachesTheScreensThatImportIt' ../baseline.log | grep -F 'Code=257' | grep -F 'Win32Error(code: 5)'
+      - name: Verify the fixture with all existing resolver assertions
+        shell: bash
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          git apply --whitespace=error ../fixture.diff
+          git diff --check
+          git diff | bash scripts/unsafe-diff.sh -
+          test "$(git diff --name-only)" = "Tests/LoomUIPortableTests/ScreenResolverTests.swift"
+          MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 --filter ScreenResolverTests 2>&1 | tee ../resolver.log
+          grep -F 'testAChangedModuleReachesTheScreensThatImportIt' ../resolver.log | grep 'passed'
+          for i in 1 2 3 4; do
+            MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 --skip-build --filter ScreenResolverTests.testAChangedModuleReachesTheScreensThatImportIt
+          done
+      - name: Run the full portable suite
+        shell: bash
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 2>&1 | tee ../suite.log
