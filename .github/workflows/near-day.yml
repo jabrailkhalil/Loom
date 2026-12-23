@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: TelegramMessenger/Loom
-          ref: 8d222f842f84e5244db76cdcdea18018fcd546bf
+          ref: dae011c73b4cea289321b04d78ed66168620e5c3
           path: source
           persist-credentials: false
       - name: Confirm patch inputs
