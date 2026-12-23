@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: TelegramMessenger/Loom
-          ref: b760c7b38441ba4652ed603e7a03bd7e643774ec
+          ref: 6be5e51e483f3e567c8a3404af7fd876d41b3910
           path: source
           persist-credentials: false
       - name: Replay Android touch and fling on the unchanged base
