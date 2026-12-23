@@ -54,11 +54,7 @@ extension Screen {
         if nested.values.contains(where: { $0.lift() }) { return true }
         let pages = Array(pageSwipes.keys), still = glideOwner != nil && reducesMotion
         for id in pages { settlePage(id) }
-        #if os(macOS)
-        if !pages.isEmpty { scrollRouter.claim(at: clock.now) }
-        #else
         scrollRouter.reset()
-        #endif
         if still { glideOwner = nil }
         return still || !pages.isEmpty
     }
@@ -161,11 +157,10 @@ extension Screen {
     }
 
     func swipe(_ pager: Element, to x: CGFloat) {
-        let width = pager.frame.width - pager.style.padding.horizontal
+        let width = pager.pageWidth
         guard width > 0 else { return }
         let selected = pager.selectedPage, id = ObjectIdentifier(pager)
-        let delta = x - LayoutEngine.pagerRest(pager, page: selected, width: width)
-        let offset = max(-width, min(width, pager.rightToLeft ? delta : -delta))
+        let offset = max(-width, min(width, pager.pagerOffset(showing: x)))
         var swipe = pageSwipes[id] ?? PageSwipe(pager, width: width)
         swipe.cancel()
         swipe.samples.append(LoomPagingState.Sample(timestamp: clock.now, delta: Double(offset - pager.pagerOffset)))
@@ -173,7 +168,7 @@ extension Screen {
         swipe.cancel = clock.schedule(scrollRouter.gestureTimeout) { [weak self] in self?.settlePage(id) }
         pageSwipes[id] = swipe
         pager.pagerOffset = offset
-        pager.pagerKeep = offset > 0 ? selected - 1 : offset < 0 ? selected + 1 : -1
+        pager.pagerKeep = LoomPagingState.neighbor(of: selected, offset: Double(offset)) ?? -1
         pager.scrollOffset.x = LayoutEngine.pagerScroll(pager, page: selected, offset: offset, width: width)
         firePage(pager, position: CGFloat(selected) - offset / width, animated: false)
     }

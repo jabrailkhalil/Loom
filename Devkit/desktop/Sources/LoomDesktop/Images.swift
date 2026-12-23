@@ -3,6 +3,11 @@ import Foundation
 import LoomCompiler
 import LoomCore
 
+struct HostPicture {
+    let id: UInt32
+    var next: Double?
+}
+
 final class Images {
     enum Art {
         case vector(LoomVector, Icon)
@@ -41,6 +46,7 @@ final class Images {
     private(set) var handles: [String: UInt32] = [:]
     private var paths: [String: LoomVector?] = [:]
     private let iconSet: LoomIconCatalog?
+    private let grays = GrayImages()
     let bitmapScale = 2.0
     var probe: (UInt32) -> (state: UInt32, size: CGSize) = { (loom_image_state($0), CGSize(width: Double(loom_image_width($0)), height: Double(loom_image_height($0)))) }
 
@@ -79,6 +85,14 @@ final class Images {
     }
 
     func takesInk(_ name: String) -> Bool { iconSet != nil && packed(name) != nil }
+
+    func gray(_ name: String) -> Art? {
+        switch art(name) {
+        case let .vector(vector, icon)?: return .vector(grays.vector(name, vector), icon)
+        case let .bitmap(id, scale)?: return grays.picture(id).map { .bitmap($0, scale: scale) }
+        case nil: return nil
+        }
+    }
 
     static func isSymbol(_ name: String) -> Bool { !name.isEmpty && name.utf8.allSatisfy { 97...122 ~= $0 || 48...57 ~= $0 || $0 == 46 } }
 
@@ -128,6 +142,8 @@ final class Images {
         let file = media[name] ?? media.filter { $0.key.hasSuffix("*") && name.hasPrefix($0.key.dropLast()) }.max { $0.key.count < $1.key.count }?.value
         return file.map { mediaFolder.appendingPathComponent($0) }
     }
+
+    var host: ((String, CGSize) -> HostPicture?)?
 
     func picture(_ name: String) -> UInt32? { lookup(name).map(open) }
 

@@ -54,7 +54,7 @@ final class Field {
     static func wrapsPlaceholder(_ e: Element) -> Bool { e.kind == .textField && e.style.placeholderLines != 1 && !e.style.placeholder.isEmpty }
     static let margin = 5.0
     static func bare(_ e: Element) -> Bool { e.kind == .textField && [nil, .token("clear"), .rgba(0)].contains(e.style.background) }
-    static func edge(_ e: Element) -> CGFloat { bare(e) ? 2 : 8 }
+    static func edge(_ e: Element) -> CGFloat { 10 }
     static func inset(_ e: Element) -> CGFloat { max(edge(e), e.style.logicalPadding.leading) }
 
     static func block(_ e: Element, _ type: Typesetter, width: CGFloat, text: String? = nil) -> TextBlock {
@@ -214,6 +214,8 @@ struct FieldLayout {
         let from = block.x(line, start), to = block.x(line, end), x = Double(p.x) - lead(line)
         return x >= min(from, to) && x < max(from, to) ? before : offset
     }
+
+    func isRightToLeft(at offset: Int) -> Bool { !edit.text.isEmpty && !secure && block.isRightToLeft(line(offset, byte(offset))) }
 
     func edge(_ offset: Int, end: Bool) -> FieldSpot {
         guard block.lines > 1 else { return FieldSpot(offset: end ? edit.length : 0, line: 0) }

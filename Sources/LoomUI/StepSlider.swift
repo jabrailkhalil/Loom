@@ -22,8 +22,7 @@ final class StepSliderBox {
 
 extension TextSystem {
     func stepSliderBox(_ e: Element) -> StepSliderBox {
-        let read = LoomStepOption.read(e.style.steps)
-        let key = StepSliderBox.Key(titles: read.titled ? read.options.map(\.title) : [], markers: LoomStepOption.markers(e.style.markers))
+        let key = StepSliderBox.Key(titles: e.style.stepsTitled ? LoomStepOption.read(e.style.steps).map(\.title) : [], markers: LoomStepOption.markers(e.style.markers))
         if let b = e.textLayout as? StepSliderBox, b.key == key { return b }
         func text(_ string: String, size: CGFloat) -> TextBox {
             box(for: TextKey(text: string, font: FontSpec(size: size), lineLimit: 1, align: .start, strike: false, underline: false))
@@ -92,15 +91,16 @@ final class StepSliderLayer: LoomLayer {
     }
 
     override func configure(_ e: Element, theme: LoomTheme) {
-        let read = LoomStepOption.read(e.style.steps)
+        let nextOptions = LoomStepOption.read(e.style.steps)
+        let nextTitled = e.style.stepsTitled
         let nextColors = (accent: theme.color(nil, default: "accent"), gray: theme.color(nil, default: "secondary"), text: theme.color(nil, default: "text"), card: theme.color(nil, default: "card"), border: theme.color(nil, default: "separator"))
         let nextBox = e.textLayout as? StepSliderBox
         let nextMirrored = e.style.flipsForRightToLeft
-        let changed = read.options != options || read.titled != titled || insets != e.style.padding || box !== nextBox || !sameColors(nextColors) || nextMirrored != mirrored
+        let changed = nextOptions != options || nextTitled != titled || insets != e.style.logicalPadding || box !== nextBox || !sameColors(nextColors) || nextMirrored != mirrored
         mirrored = nextMirrored
-        options = read.options
-        titled = read.titled
-        insets = e.style.padding
+        options = nextOptions
+        titled = nextTitled
+        insets = e.style.logicalPadding
         box = nextBox
         colors = nextColors
         images = theme.images
@@ -134,7 +134,7 @@ final class StepSliderLayer: LoomLayer {
             sync(&imageLayers, 0)
             sync(&markerLayers, 0)
             ink = LoomStepSliderInk()
-            lens?.reset()
+            removeLens()
             CATransaction.commit()
             return
         }
@@ -144,9 +144,9 @@ final class StepSliderLayer: LoomLayer {
         grayLine.backgroundColor = colors.gray
         grayLine.position = CGPoint(x: g.lineEnd, y: g.lineY)
         thumb.borderColor = colors.border
-        sync(&squares, g.count)
-        sync(&dots, g.count)
-        for i in 0..<g.count {
+        sync(&squares, g.marks.count)
+        sync(&dots, g.marks.count)
+        for i in g.marks {
             squares[i].backgroundColor = colors.card
             squares[i].frame = g.squareRect(i)
             dots[i].frame = g.dotRect(i)
@@ -244,14 +244,19 @@ final class StepSliderLayer: LoomLayer {
         }
     }
 
-    private func updateLens(from previous: CGRect?, animation: LoomLensAnimation) {
-        guard let g = geometry, g.count > 0, lensEnabled() else {
-            if let lens {
-                self.lens = nil
-                lens.reset()
-                lens.root.removeFromSuperlayer()
-            }
-            setThumbOpacity(1, animated: false)
+    private func removeLens() {
+        lens?.reset()
+        lens?.root.removeFromSuperlayer()
+        lens = nil
+        restoreThumb()
+    }
+
+    private func updateLens(from previous: CGRect?, animation: LoomLensAnimation, reduceMotion: Bool? = nil, enabled: Bool? = nil) {
+        let reduced = reduceMotion ?? ((lifted || lens != nil) && LoomStepSliderMotion.reduceMotion())
+        let motion = state.lens(installed: lens != nil, reduceMotion: reduced, enabled: enabled ?? lensEnabled())
+        guard motion != .unchanged else { return }
+        guard motion != .remove, let g = geometry else {
+            removeLens()
             return
         }
         let pose = state.lensPose(in: g, from: previous)
@@ -262,30 +267,31 @@ final class StepSliderLayer: LoomLayer {
             created.update(lensFrame: pose.start, progress: 0, backingScale: contentsScale, animation: .immediate, restingBlurRadius: 0, restingTint: nil, sources: [])
         }
         guard let lens else {
-            setThumbOpacity(1, animated: false)
+            restoreThumb()
             return
         }
         lens.layoutHost(lensHost.bounds)
         lens.update(lensFrame: pose.frame, progress: pose.progress, backingScale: contentsScale, animation: animation, restingBlurRadius: 0, restingTint: nil, sources: [])
-        setThumbOpacity(pose.thumbOpacity(covered: lens.hasSurface), animated: true)
+        fadeThumb(to: pose.thumbOpacity(covered: lens.hasSurface))
     }
 
-    private func setThumbOpacity(_ opacity: Float, animated: Bool) {
+    private func restoreThumb() {
+        thumb.removeAnimation(forKey: "stepFade")
+        thumb.opacity = 1
+    }
+
+    private func fadeThumb(to opacity: Float) {
         guard thumb.opacity != opacity else { return }
         let previous = thumb.presentation()?.opacity ?? thumb.opacity
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         thumb.opacity = opacity
-        if animated {
-            let a = CABasicAnimation(keyPath: "opacity")
-            a.fromValue = previous
-            a.toValue = opacity
-            a.duration = LoomStepSliderMotion.fadeDuration
-            a.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            thumb.add(a, forKey: "stepFade")
-        } else {
-            thumb.removeAnimation(forKey: "stepFade")
-        }
+        let a = CABasicAnimation(keyPath: "opacity")
+        a.fromValue = previous
+        a.toValue = opacity
+        a.duration = LoomStepSliderMotion.fadeDuration
+        a.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        thumb.add(a, forKey: "stepFade")
         CATransaction.commit()
     }
 
@@ -297,10 +303,13 @@ final class StepSliderLayer: LoomLayer {
 
     @discardableResult
     func press(at p: CGPoint) -> Bool {
-        guard let g = geometry, let from = state.press(at: p, in: g, lifts: lensEnabled(), reduceMotion: LoomStepSliderMotion.reduceMotion(), time: now()) else { return false }
+        guard let g = geometry else { return false }
+        let reduceMotion = LoomStepSliderMotion.reduceMotion()
+        let enabled = !reduceMotion && lensEnabled()
+        guard let from = state.press(at: p, in: g, lifts: enabled, reduceMotion: reduceMotion, time: now()) else { return false }
         cancelPendingSelection()
         LoomLayerTransaction.still { showPosition() }
-        updateLens(from: g.thumbRect(at: from), animation: .spring(duration: LoomStepSliderMotion.lensDuration))
+        updateLens(from: g.thumbRect(at: from), animation: .spring(duration: LoomStepSliderMotion.lensDuration), reduceMotion: reduceMotion, enabled: enabled)
         return true
     }
 
@@ -311,9 +320,10 @@ final class StepSliderLayer: LoomLayer {
     }
 
     func release(commit: @escaping (Int) -> Void) {
-        guard let release = state.release(reduceMotion: LoomStepSliderMotion.reduceMotion(), time: now()) else { return }
+        let reduceMotion = LoomStepSliderMotion.reduceMotion()
+        guard let release = state.release(reduceMotion: reduceMotion, time: now()) else { return }
         LoomLayerTransaction.still { showPosition() }
-        updateLens(from: geometry?.thumbRect(at: release.from), animation: .spring(duration: LoomStepSliderMotion.lensDuration))
+        updateLens(from: geometry?.thumbRect(at: release.from), animation: .spring(duration: LoomStepSliderMotion.lensDuration), reduceMotion: reduceMotion)
         guard release.changes else { return }
         let work = DispatchWorkItem { [weak self] in
             self?.pendingSelect = nil
@@ -327,7 +337,7 @@ final class StepSliderLayer: LoomLayer {
         guard state.cancelPress() else { return }
         LoomLayerTransaction.still { showPosition() }
         lens?.reset()
-        setThumbOpacity(1, animated: false)
+        restoreThumb()
     }
 
     func step(_ delta: Int) -> Int? {
@@ -346,10 +356,7 @@ final class StepSliderLayer: LoomLayer {
         colors = nil
         geometry = nil
         options = []
-        lens?.reset()
-        lens?.root.removeFromSuperlayer()
-        lens = nil
-        thumb.opacity = 1
-        for l in [thumb, grayLine] + dots { l.removeAllAnimations() }
+        removeLens()
+        for l in [thumb, grayLine] + dots { l.removeAnimation(forKey: "stepSettle") }
     }
 }

@@ -1,71 +1,32 @@
 import Foundation
 import LoomCore
 
-struct LoomGlassSpecPolicy {
-    let radius: CGFloat
-    let tint: Value?
-    let tintAlpha: CGFloat
-    let colorAlpha: CGFloat?
-    let customTint: Bool
-    let appearance: String?
-    let shadow: Bool
-    let border: Bool
-    let forceBlur: Bool
-
-    init(_ value: Value, cornerRadius: CGFloat, backgroundLightness: @autoclosure () -> CGFloat) {
-        let fields: LoomRecord?
-        if case let .record(r) = value { fields = r } else { fields = nil }
-        radius = Self.radius(fields, cornerRadius: cornerRadius)
-        let alpha = fields?["tintAlpha"]?.asDouble.map { CGFloat($0) }
-        tint = fields?["tint"].flatMap { $0 == .null ? nil : $0 }
-        customTint = tint != nil && fields?["customTint"]?.isTruthy == true
-        colorAlpha = tint != nil && !customTint ? alpha : nil
-        tintAlpha = colorAlpha == nil ? alpha ?? 0.3 : 0.3
-        switch fields?["appearance"]?.text {
-        case "dark": appearance = "dark"
-        case "light": appearance = "light"
-        case "chrome": appearance = backgroundLightness() < 0.5 ? "dark" : "light"
-        default: appearance = nil
-        }
-        func enabled(_ key: String) -> Bool {
-            guard let field = fields?[key], field != .null else { return true }
-            return field.isTruthy
-        }
-        shadow = enabled("shadow")
-        border = enabled("border")
-        forceBlur = fields?["forceBlur"]?.isTruthy == true
-    }
-
-    static func radius(_ fields: LoomRecord?, cornerRadius: CGFloat) -> CGFloat {
-        let explicit = fields?["radius"]?.asDouble ?? fields?["cornerRadius"]?.asDouble
-        return explicit.map { CGFloat($0) } ?? (cornerRadius > 0 ? cornerRadius : 16)
-    }
-
-    enum Tint: Equatable {
-        case srgb(CGFloat, CGFloat, CGFloat, CGFloat)
-        case themed(ColorRef?, defaultToken: String)
-    }
-
-    static func glassTint(_ value: Value) -> Tint {
-        if let list = value.asList, list.count == 3 || list.count == 4 {
-            let c = list.map { CGFloat(max(0, min(1, $0.asDouble ?? 0))) }
-            return .srgb(c[0], c[1], c[2], c.count == 4 ? c[3] : 1)
-        }
-        return .themed(ColorRef(value), defaultToken: "card")
-    }
-
-    static func lightness(_ rgb: [CGFloat]) -> CGFloat {
-        let weights = MetalGlassTintRule.lumaWeights
-        return CGFloat(weights[0]) * rgb[0] + CGFloat(weights[1]) * rgb[1] + CGFloat(weights[2]) * rgb[2]
-    }
-}
-
 enum LoomHostedGlassParkingPolicy {
+    static let attachMargin: CGFloat = 120
+    static let keepMargin: CGFloat = 240
+    static let scrollStep: CGFloat = 40
+
+    enum Step: Equatable { case keep, forget, park, attach }
+
+    static func live(_ e: Element?, blends: Bool, visible: CGRect, frame: () -> CGRect) -> Step {
+        guard let e, !blends else { return .forget }
+        return e.rendered && !isNear(e, visible, margin: keepMargin, frame: frame) ? .park : .keep
+    }
+
+    static func parked(_ e: Element?, visible: CGRect, frame: () -> CGRect) -> Step {
+        guard let e else { return .forget }
+        return e.rendered && isNear(e, visible, margin: attachMargin, frame: frame) ? .attach : .keep
+    }
+
+    private static func isNear(_ e: Element, _ visible: CGRect, margin: CGFloat, frame: () -> CGRect) -> Bool {
+        hostedGlassNear(e, margin: margin) ?? frame().intersects(visible.insetBy(dx: -margin, dy: -margin))
+    }
+
     static func hostedGlassParkable(lazy: Bool, blendingGlassGroupCount: Int) -> Bool {
         lazy && blendingGlassGroupCount == 0
     }
 
-    static func parksHostedGlass(frame: CGRect, visible: CGRect, hosted: Bool, keep: CGFloat, attach: CGFloat) -> Bool {
+    static func parksHostedGlass(frame: CGRect, visible: CGRect, hosted: Bool, keep: CGFloat = keepMargin, attach: CGFloat = attachMargin) -> Bool {
         let margin = hosted ? keep : attach
         return !frame.intersects(visible.insetBy(dx: -margin, dy: -margin))
     }
@@ -97,7 +58,7 @@ enum LoomHostedGlassParkingPolicy {
         scrolls[id] = o
     }
 
-    static func shouldUpdate(visible: CGRect, lastChecked: CGRect?, travel: CGFloat, step: CGFloat) -> Bool {
+    static func shouldUpdate(visible: CGRect, lastChecked: CGRect?, travel: CGFloat, step: CGFloat = scrollStep) -> Bool {
         if let last = lastChecked, last.size == visible.size, travel < step,
            abs(last.minY - visible.minY) < step, abs(last.minX - visible.minX) < step { return false }
         return true

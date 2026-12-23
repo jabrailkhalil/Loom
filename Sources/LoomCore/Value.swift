@@ -49,6 +49,11 @@ public enum Value: Hashable {
         return value
     }
 
+    public var asCoordinate: CGFloat? {
+        guard let value = asDouble, !value.isNaN else { return nil }
+        return CGFloat(max(-LoomRuntimeLimits.coordinate, min(LoomRuntimeLimits.coordinate, value)))
+    }
+
     @inlinable
     public var asFiniteFloat: Float? {
         guard let value = asFiniteDouble else { return nil }
@@ -92,7 +97,7 @@ public enum Value: Hashable {
         case let .bool(b): return b ? "true" : "false"
         case let .int(i): return String(i)
         case let .double(d):
-            if d.rounded() == d, abs(d) < 1e15 { return String(Int(d)) }
+            if d.rounded() == d, abs(d) < 9.2e18 { return String(Int(d)) }
             return String(d)
         case let .string(s): return s
         case let .spans(s): return s.string

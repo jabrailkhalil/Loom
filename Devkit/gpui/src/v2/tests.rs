@@ -1129,6 +1129,30 @@ fn a_ring_paints_its_arcs_with_a_vertical_gradient() {
     assert!(s.read(&broken).is_err());
 }
 
+#[test]
+fn arcs_of_a_ring_end_in_half_circles_and_scale_with_it() {
+    use std::f32::consts::PI;
+    let ring = |factor: f32, arcs: &[f32]| {
+        let mut p = vec![0, 0, F(32. / factor), F(32. / factor), F(12. / factor), F(4. / factor), RED, RED];
+        p.push(arcs.len() as u32 / 2);
+        p.extend(arcs.iter().map(|v| F(*v)));
+        let mut list = List::new();
+        list.push(11, &[F(factor), 0, 0, F(factor), 0, 0]);
+        list.push(76, &p);
+        list.push(12, &[]);
+        list.finish()
+    };
+    let mut s = surface(32, 32);
+    let plain = s.read(&ring(1., &[0., PI / 2.])).unwrap();
+    let alpha = |x: usize, y: usize| plain[(y * 32 + x) * 4 + 3];
+    assert_eq!([alpha(27, 17), alpha(17, 27), alpha(27, 12)], [255, 255, 0]);
+    assert!(alpha(27, 14) > 200 && alpha(25, 14) < 60);
+    let turned = s.read(&ring(1., &[-4. * PI, PI / 4., 2.25 * PI, PI / 4.])).unwrap();
+    let close = |other: &[u8]| plain.iter().zip(other).all(|(a, b)| a.abs_diff(*b) <= 3);
+    assert!(close(&turned));
+    assert!(close(&s.read(&ring(2., &[0., PI / 2.])).unwrap()));
+}
+
 #[cfg(has_paths)]
 #[test]
 fn cached_paths_follow_new_generations() {
@@ -1262,7 +1286,48 @@ fn nested_changing_groups_share_leveled_scratch_pages() {
 }
 
 #[test]
+fn changing_nested_rows_only_need_two_targets_per_row() {
+    check_nested_rows(3, 223);
+    check_nested_rows(5, 247);
+}
+
+fn check_nested_rows(depth: usize, faded: u8) {
+    let mut warm = surface(1200, 630);
+    for step in 0..4 {
+        let mut list = List::new();
+        list.quad([0., 0., 1200., 630.], WHITE);
+        for (row, color) in [RED, GREEN, BLUE].into_iter().enumerate() {
+            let y = row as f32 * 210.;
+            for _ in 0..depth {
+                list.push(9, &[F(0.5)]);
+            }
+            list.quad([0., y, 1200., 200.], color);
+            list.quad([step as f32, y, 24., 24.], WHITE);
+            for _ in 0..depth {
+                list.push(10, &[]);
+            }
+        }
+        let frame = list.finish();
+        let pixels = warm.read(&frame).unwrap();
+        assert!(pixels == surface(1200, 630).read(&frame).unwrap());
+        check(&pixels, 1200, 600, 100, [255, faded, faded, 255]);
+        check(&pixels, 1200, 600, 310, [faded, 255, faded, 255]);
+        check(&pixels, 1200, 600, 520, [faded, faded, 255, 255]);
+        assert_eq!(warm.cache.pooled_pages(256), 6);
+    }
+}
+
+#[test]
 fn narrow_group_reuses_the_previous_scratch_shelf() {
+    check_previous_scratch_shelf(false);
+}
+
+#[test]
+fn nested_group_does_not_hide_the_previous_scratch_shelf() {
+    check_previous_scratch_shelf(true);
+}
+
+fn check_previous_scratch_shelf(nested: bool) {
     let mut warm = surface(2048, 630);
     for step in 0..4 {
         let mut list = List::new();
@@ -1272,6 +1337,12 @@ fn narrow_group_reuses_the_previous_scratch_shelf() {
             list.push(9, &[F(0.5)]);
             list.quad([0., y, width, 200.], RED);
             list.quad([step as f32, y, 24., 24.], BLUE);
+            if nested && i == 0 {
+                list.push(9, &[F(0.5)]);
+                list.quad([0., y, 24., 24.], GREEN);
+                list.quad([step as f32, y, 12., 12.], BLUE);
+                list.push(10, &[]);
+            }
             list.push(10, &[]);
         }
         let frame = list.finish();
@@ -1280,7 +1351,7 @@ fn narrow_group_reuses_the_previous_scratch_shelf() {
         check(&pixels, 2048, 1199, 100, [255, 128, 128, 255]);
         check(&pixels, 2048, 799, 520, [255, 128, 128, 255]);
         check(&pixels, 2048, 800, 520, [255, 255, 255, 255]);
-        assert_eq!(warm.cache.pooled_pages(256), 2);
+        assert_eq!(warm.cache.pooled_pages(256), 2 + usize::from(nested));
     }
 }
 

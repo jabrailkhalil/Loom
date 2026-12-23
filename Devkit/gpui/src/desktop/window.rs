@@ -1,4 +1,4 @@
-use super::{access, drops, field, glass, glide::Glide, media, shield, stage, surface, text};
+use super::{access, drops, field, glass, glide::{Glide, Momentum}, media, shield, stage, surface, text};
 use gpui::{
     App, AppContext, Bounds, ClipboardItem, Context, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
@@ -64,6 +64,7 @@ thread_local! {
     static GLIDE: RefCell<Glide> = RefCell::default();
     static GLIDE_FRAME: Cell<Option<GlideFrame>> = const { Cell::new(None) };
     static GLIDE_GENERATION: Cell<u64> = const { Cell::new(0) };
+    static MOMENTUM: Cell<Momentum> = const { Cell::new(Momentum::Fingers) };
     #[cfg(test)]
     static TEST_TIME: Cell<Option<f64>> = const { Cell::new(None) };
     static ACTIVE: Cell<bool> = const { Cell::new(false) };
@@ -94,7 +95,7 @@ fn stage_frame(bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) -> Opt
     ACTIVE.set(window.is_window_active());
     let drawn = surface::measure(w, h);
     if drawn {
-        access::begin(window);
+        access::begin(window, now());
         hooks(|hooks| (hooks.frame)(w, h, window.scale_factor(), now()));
         stage::sweep(cx, window);
     }
@@ -133,6 +134,7 @@ pub fn forget() {
     PENDING.take();
     GLIDE.with_borrow_mut(Glide::stop);
     GLIDE_FRAME.take();
+    MOMENTUM.take();
     GLIDE_GENERATION.set(GLIDE_GENERATION.get().wrapping_add(1));
     GENERATION.set(GENERATION.get() + 1);
     SHOWN.set(None);
@@ -238,15 +240,13 @@ pub fn settle(window: &mut Window, cx: &mut App) {
     if pending.redraw && surface::request_redraw() {
         request_frame(window);
     }
-    let Some(delay) = pending.wake else { return };
+    let Some(delay) = pending.wake.into_iter().chain(access::next_update(now())).reduce(f64::min) else { return };
     let generation = GENERATION.get() + 1;
     GENERATION.set(generation);
     if delay <= 0.02 {
-        window.on_next_frame(move |window, cx| {
-            if GENERATION.get() == generation && surface::request_redraw() {
-                advance(window, cx);
-            }
-        });
+        if surface::request_redraw() {
+            request_frame(window);
+        }
         return;
     }
     window
@@ -288,6 +288,12 @@ fn code(key: &str, modifiers: Modifiers) -> Option<u32> {
     sent.then_some(at as u32)
 }
 
+fn typed(stroke: &Keystroke) -> Option<&str> {
+    let held = stroke.modifiers.control || stroke.modifiers.platform || stroke.modifiers.function;
+    let text = stroke.key_char.as_deref().filter(|_| !held && !field::active())?;
+    (!text.is_empty() && !text.chars().any(char::is_control)).then_some(text)
+}
+
 fn canonical(stroke: &Keystroke) -> (&str, Modifiers) {
     let (control, shift) = (Modifiers::control(), Modifiers::shift());
     match stroke.key.as_str() {
@@ -315,6 +321,8 @@ impl Render for Screen {
                     paste(cx);
                 } else if let Some(code) = code(key, modifiers) {
                     input(|h| (h.key)(0, code, mask(modifiers) | u32::from(event.is_held) << 5));
+                } else if let Some(text) = typed(&event.keystroke) {
+                    field::type_without_field(text);
                 } else {
                     return;
                 }
@@ -375,13 +383,7 @@ fn glide(position: gpui::Point<Pixels>, window: &mut Window) {
         if dx == 0. && dy == 0. {
             return glide(position, window);
         }
-        let moves = STEP.get().map_or_else(
-            || {
-                input(|h| (h.scroll)(x, y, dx, dy, true));
-                true
-            },
-            |step| step(x, y, dx, dy),
-        );
+        let moves = step(x, y, dx, dy);
         settle(window, cx);
         if moves {
             glide(position, window);
@@ -389,6 +391,16 @@ fn glide(position: gpui::Point<Pixels>, window: &mut Window) {
             GLIDE.with_borrow_mut(Glide::stop);
         }
     });
+}
+
+fn step(x: f32, y: f32, dx: f32, dy: f32) -> bool {
+    STEP.get().map_or_else(
+        || {
+            input(|h| (h.scroll)(x, y, dx, dy, true));
+            true
+        },
+        |step| step(x, y, dx, dy),
+    )
 }
 
 fn listen(window: &mut Window) {
@@ -428,6 +440,7 @@ fn listen(window: &mut Window) {
             if e.touch_phase == gpui::TouchPhase::Cancelled {
                 GLIDE.with_borrow_mut(Glide::stop);
                 GLIDE_FRAME.update(|frame| frame.map(|_| GlideFrame::Cancelled));
+                MOMENTUM.take();
                 if let Some(cancel) = SCROLL_CANCEL.get() {
                     cancel();
                     settle(window, cx);
@@ -439,6 +452,12 @@ fn listen(window: &mut Window) {
                 ScrollDelta::Lines(d) => super::scroll::ScrollUnit::Lines { dx: d.x, dy: d.y },
             };
             let normalized = super::scroll::normalize(unit, super::scroll::DEFAULT_LINE_HEIGHT_PX);
+            let momentum = MOMENTUM.take();
+            if cfg!(target_os = "macos") && normalized.precise && e.touch_phase == gpui::TouchPhase::Moved && momentum.continues(now()) {
+                let (x, y) = (e.position.x.into(), e.position.y.into());
+                MOMENTUM.set(momentum.next(normalized.is_zero(), now(), || step(x, y, normalized.dx, normalized.dy)));
+                return settle(window, cx);
+            }
             if !normalized.is_zero() {
                 GLIDE_FRAME.update(|frame| frame.map(|_| GlideFrame::Cancelled));
                 input(|h| (h.scroll)(e.position.x.into(), e.position.y.into(), normalized.dx, normalized.dy, normalized.precise));
@@ -446,9 +465,11 @@ fn listen(window: &mut Window) {
             }
             let lifted = normalized.precise && e.touch_phase == gpui::TouchPhase::Ended;
             if lifted {
-                if LIFT.get().is_some_and(|lift| lift()) {
+                let taken = LIFT.get().is_some_and(|lift| lift());
+                if taken {
                     GLIDE.with_borrow_mut(Glide::stop);
                 }
+                MOMENTUM.set(Momentum::lifted(taken, now()));
                 settle(window, cx);
             }
             if cfg!(target_os = "linux") {
@@ -481,7 +502,12 @@ pub fn load_fonts(cx: &mut App) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn load_fonts(cx: &mut App) {
+    cx.set_font_smoothing(false);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn load_fonts(_: &mut App) {}
 
 pub fn screen_view(window: &mut Window, cx: &mut Context<Screen>) -> Screen {
@@ -600,6 +626,17 @@ pub fn loom_host_run(
 }
 
 #[cfg(feature = "capture")]
+thread_local! {
+    static CUT: std::cell::Cell<Option<[u32; 4]>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "capture")]
+#[ffi_export]
+pub fn loom_host_cut(x: u32, y: u32, width: u32, height: u32) {
+    CUT.set(Some([x, y, width, height]));
+}
+
+#[cfg(feature = "capture")]
 #[ffi_export]
 pub fn loom_host_capture(
     path: char_p::Ref<'_>,
@@ -613,6 +650,7 @@ pub fn loom_host_capture(
     step: extern "C" fn(u32) -> bool,
 ) -> bool {
     HOOKS.set(Some(Hooks { frame, input: Some(Input { mouse, scroll, key }) }));
+    CUT.set(None);
     let result = (|| -> gpui::Result<()> {
         let mut cx = gpui::HeadlessAppContext::with_platform(
             gpui_platform::current_text_system(),
@@ -660,7 +698,15 @@ pub fn loom_host_capture(
         for p in pixels.chunks_exact_mut(4) {
             p.swap(0, 2);
         }
-        image::save_buffer(path.to_str(), &pixels, extent.width.0 as u32, extent.height.0 as u32, image::ColorType::Rgba8)?;
+        let (width, height) = (extent.width.0 as u32, extent.height.0 as u32);
+        let Some([x, y, w, h]) = CUT.take() else {
+            image::save_buffer(path.to_str(), &pixels, width, height, image::ColorType::Rgba8)?;
+            return Ok(());
+        };
+        if w > 0 && h > 0 {
+            let whole = image::RgbaImage::from_raw(width, height, pixels).ok_or_else(|| std::io::Error::other("a frame without all of its pixels"))?;
+            image::imageops::crop_imm(&whole, x, y, w, h).to_image().save(path.to_str())?;
+        }
         Ok(())
     })();
     surface::recycle();
@@ -940,6 +986,152 @@ mod tests {
                 RECEIVED.take()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_moving_screen_is_described_ten_times_a_second_and_once_more_when_it_stops() {
+        thread_local! {
+            static DESCRIBED: RefCell<Vec<bool>> = RefCell::default();
+            static MOVING: Cell<bool> = const { Cell::new(true) };
+        }
+        extern "C" fn animate(_: f32, _: f32, _: f32, _: f64) {
+            DESCRIBED.with_borrow_mut(|d| d.push(access::loom_access_active()));
+            if MOVING.get() {
+                loom_host_redraw();
+            }
+        }
+
+        let _guard = media::tests::exclusive();
+        forget();
+        surface::recycle();
+        MOVING.set(true);
+        install_hooks(animate, mouse, scroll, key);
+        let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, gpui_platform::current_text_system());
+        let handle = cx.open_window(size(px(480.), px(320.)), screen_view);
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), &cx);
+        visual.simulate_accessibility_activation();
+        visual.update(|window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        DESCRIBED.take();
+        let show = |visual: &mut gpui::VisualTestContext, time: f64| {
+            TEST_TIME.set(Some(time));
+            visual.platform_window().simulate_frame_request(Default::default());
+            visual.run_until_parked();
+        };
+        for frame in 0..25 {
+            show(&mut visual, 10. + f64::from(frame) / 100.);
+        }
+        let described = DESCRIBED.take();
+        assert_eq!((described.len(), described.iter().filter(|&&d| d).count()), (25, 3));
+
+        MOVING.set(false);
+        show(&mut visual, 10.25);
+        TEST_TIME.set(Some(10.35));
+        visual.executor().advance_clock(Duration::from_millis(100));
+        visual.run_until_parked();
+        show(&mut visual, 10.35);
+        assert_eq!(DESCRIBED.take(), [false, true]);
+
+        visual.executor().advance_clock(Duration::from_secs(1));
+        visual.run_until_parked();
+        show(&mut visual, 11.35);
+        assert!(DESCRIBED.take().is_empty(), "a still screen wakes no more");
+
+        TEST_TIME.set(None);
+        drop(visual);
+        drop(cx);
+        forget();
+        surface::recycle();
+    }
+
+    thread_local! {
+        static PREPARED: Cell<u32> = const { Cell::new(0) };
+        static FRAME_REDRAWS: Cell<bool> = const { Cell::new(false) };
+        static MOUSE_REDRAWS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    extern "C" fn animated_frame(_: f32, _: f32, _: f32, _: f64) {
+        PREPARED.set(PREPARED.get() + 1);
+        stage::loom_quad(PREPARED.get() as f32, 0., 10., 10., 0., 0., 0., 0., 0xff00_00ff, 0., 0);
+        if FRAME_REDRAWS.get() {
+            loom_host_redraw();
+        }
+        loom_host_wake(0.008);
+    }
+
+    extern "C" fn animated_mouse(_: u32, _: f32, _: f32, _: u32, _: u32, _: u32) {
+        if MOUSE_REDRAWS.get() {
+            loom_host_redraw();
+        }
+    }
+
+    struct Animated {
+        frame_redraws: bool,
+        mouse_redraws: Option<bool>,
+        is_described: bool,
+    }
+
+    fn prepared_and_shown(animated: Animated) -> Vec<(u32, u32)> {
+        let _guard = media::tests::exclusive();
+        forget();
+        surface::recycle();
+        PREPARED.set(0);
+        FRAME_REDRAWS.set(animated.frame_redraws);
+        MOUSE_REDRAWS.set(animated.mouse_redraws == Some(true));
+        TEST_TIME.set(Some(10.));
+        install_hooks(animated_frame, animated_mouse, scroll, key);
+        let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, gpui_platform::current_text_system());
+        let handle = cx.open_window(size(px(480.), px(320.)), screen_view);
+        let mut visual = gpui::VisualTestContext::from_window(handle.into(), &cx);
+        if animated.is_described {
+            visual.simulate_accessibility_activation();
+        }
+        visual.update(|window, cx| {
+            window.activate_window();
+            window.draw(cx).clear(cx);
+        });
+        visual.run_until_parked();
+        let counts = (1..=6)
+            .map(|frame| {
+                let before = (PREPARED.get(), surface::snapshot().frames);
+                if animated.mouse_redraws.is_some() {
+                    let position = gpui::point(px(20. + frame as f32), px(40.));
+                    let event = MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() };
+                    visual.update(|window, cx| window.dispatch_event(gpui::PlatformInput::MouseMove(event), cx));
+                }
+                TEST_TIME.set(Some(10. + f64::from(frame) / 120.));
+                visual.platform_window().simulate_frame_request(Default::default());
+                visual.run_until_parked();
+                (PREPARED.get() - before.0, surface::snapshot().frames - before.1)
+            })
+            .collect();
+        TEST_TIME.set(None);
+        drop(visual);
+        drop(cx);
+        forget();
+        surface::recycle();
+        counts
+    }
+
+    #[test]
+    fn a_redraw_and_a_short_wake_prepare_one_frame() {
+        let counts = prepared_and_shown(Animated { frame_redraws: true, mouse_redraws: None, is_described: false });
+        assert_eq!(counts, [(1, 1); 6]);
+    }
+
+    #[test]
+    fn a_pointer_redraw_between_animation_frames_prepares_no_second_frame() {
+        let counts = prepared_and_shown(Animated { frame_redraws: false, mouse_redraws: Some(true), is_described: false });
+        assert_eq!(counts, [(1, 1); 6]);
+    }
+
+    #[test]
+    fn pointer_input_keeps_the_next_animation_frame_for_a_screen_reader() {
+        let counts = prepared_and_shown(Animated { frame_redraws: false, mouse_redraws: Some(false), is_described: true });
+        assert_eq!(counts, [(1, 1); 6]);
     }
 
     #[test]
@@ -1233,6 +1425,68 @@ mod tests {
         GLIDE.with_borrow_mut(Glide::stop);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn momentum_glides_until_the_screen_stops_it_or_fingers_return() {
+        use gpui::TouchPhase::{Ended, Moved, Started};
+        #[derive(Debug, PartialEq)]
+        enum Got {
+            Scroll(f32),
+            Glide(f32),
+        }
+        thread_local! {
+            static GOT: RefCell<Vec<Got>> = RefCell::default();
+            static TAKES: Cell<bool> = const { Cell::new(false) };
+        }
+        extern "C" fn scrolled(_: f32, _: f32, _: f32, dy: f32, _: bool) {
+            GOT.with_borrow_mut(|got| got.push(Got::Scroll(dy)));
+        }
+        extern "C" fn glided(_: f32, _: f32, _: f32, dy: f32) -> bool {
+            GOT.with_borrow_mut(|got| got.push(Got::Glide(dy)));
+            dy.abs() > 1.
+        }
+        extern "C" fn lifted() -> bool {
+            TAKES.get()
+        }
+        let _guard = media::tests::exclusive();
+        install_hooks(frame, mouse, scrolled, key);
+        loom_host_on_lift(lifted);
+        loom_host_on_glide(glided);
+        let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, gpui_platform::current_text_system());
+        let handle = cx.open_window(size(px(480.), px(320.)), screen_view);
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+        cx.run_until_parked();
+        let mut got = |takes: bool, events: &[(f64, f32, gpui::TouchPhase)]| {
+            TAKES.set(takes);
+            MOMENTUM.take();
+            for (time, dy, touch_phase) in events {
+                TEST_TIME.set(Some(*time));
+                let event = ScrollEvent {
+                    position: gpui::point(px(50.), px(50.)),
+                    delta: ScrollDelta::Pixels(gpui::point(px(0.), px(*dy))),
+                    touch_phase: *touch_phase,
+                    ..Default::default()
+                };
+                cx.update_window(handle.into(), |_, window, cx| window.dispatch_event(gpui::PlatformInput::Scroll(event), cx)).unwrap();
+            }
+            GOT.take()
+        };
+        let flick = [(0., -9., Started), (0.01, -8., Moved), (0.02, 0., Ended)];
+        let with = |events: &[(f64, f32, gpui::TouchPhase)]| [&flick[..], events].concat();
+        let fingers = || vec![Got::Scroll(-9.), Got::Scroll(-8.)];
+        let after = |events: Vec<Got>| fingers().into_iter().chain(events).collect::<Vec<_>>();
+        assert_eq!(got(false, &with(&[(0.03, 0., Moved), (0.04, -7., Moved), (0.05, -6., Moved), (0.06, 0., Moved), (0.07, -5., Moved)])),
+            after(vec![Got::Glide(-7.), Got::Glide(-6.), Got::Glide(0.)]));
+        assert_eq!(got(false, &with(&[(0.03, -1., Moved), (0.04, -7., Moved)])), after(vec![Got::Glide(-1.)]));
+        assert_eq!(got(true, &with(&[(0.03, -7., Moved), (0.2, -6., Moved), (0.4, -5., Moved)])), fingers());
+        assert_eq!(got(true, &with(&[(0.03, -7., Moved), (0.04, -4., Started), (0.05, -3., Moved)])), after(vec![Got::Scroll(-4.), Got::Scroll(-3.)]));
+        assert_eq!(got(false, &with(&[(0.5, -7., Moved)])), after(vec![Got::Scroll(-7.)]));
+        TEST_TIME.set(None);
+        LIFT.set(None);
+        STEP.set(None);
+        forget();
+    }
+
     #[test]
     fn a_cancelled_scroll_reports_neither_a_delta_nor_a_lift() {
         use gpui::TouchPhase::{Cancelled, Ended, Moved};
@@ -1304,6 +1558,44 @@ mod tests {
         assert!(reported(pressed("down")));
         assert!(reported(pressed("q")));
         assert!(!reported(gpui::PlatformInput::MouseExited(MouseExitEvent { position, pressed_button: None, modifiers: Modifiers::default() })));
+    }
+
+    #[test]
+    fn text_typed_without_a_field_has_no_session() {
+        thread_local! {
+            static TYPED: RefCell<Vec<(u32, u32)>> = RefCell::default();
+        }
+        extern "C" fn edited(kind: u32, session: u32, _: u32, _: u32, _: char_p::Raw, _: u32, _: u32) {
+            TYPED.with_borrow_mut(|typed| typed.push((kind, session)));
+        }
+        extern "C" fn rect(_: u32, _: u32, _: u32) -> field::LoomHostRect {
+            field::LoomHostRect::default()
+        }
+        extern "C" fn index(_: u32, _: f32, _: f32) -> u32 {
+            0
+        }
+        let _guard = media::tests::exclusive();
+        install_hooks(frame, mouse, scroll, key);
+        field::reset();
+        field::loom_host_text_input(edited, rect, index);
+        let mut cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, gpui_platform::current_text_system());
+        let handle = cx.open_window(size(px(480.), px(320.)), screen_view);
+        cx.update_window(handle.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+        cx.run_until_parked();
+        let mut press = |key: &str, text: Option<&str>, modifiers| {
+            let keystroke = Keystroke { modifiers, key: key.into(), key_char: text.map(Into::into) };
+            let event = KeyDownEvent { keystroke, is_held: false, prefer_character_input: false };
+            cx.update_window(handle.into(), |_, window, cx| window.dispatch_event(gpui::PlatformInput::KeyDown(event), cx)).unwrap();
+            TYPED.take()
+        };
+        assert_eq!(press("d", Some("d"), Modifiers::default()), [(0, 0)]);
+        assert_eq!(press("d", Some("D"), Modifiers::shift()), [(0, 0)]);
+        assert!(press("d", Some("d"), Modifiers::control()).is_empty());
+        assert!(press("tab", Some("\t"), Modifiers::default()).is_empty());
+        assert!(press("f5", None, Modifiers::default()).is_empty());
+        assert!(press("space", Some(" "), Modifiers::default()).is_empty());
+        RECEIVED.take();
+        field::reset();
     }
 
     #[test]

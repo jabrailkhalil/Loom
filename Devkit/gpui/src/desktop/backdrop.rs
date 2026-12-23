@@ -53,9 +53,9 @@ impl Backdrop {
         out[4..8].copy_from_slice(&radii.map(|radius| f32::from(radius) * scale));
         out[8..12].copy_from_slice(&[sigma, self.look.saturation, self.look.brightness, self.look.edge * scale]);
         out[12..16].copy_from_slice(&[step(sigma), 0., 0., self.look.opacity]);
-        let colors = [self.look.tint, self.look.tone, self.look.darken];
-        for (slot, color) in out[16..28].chunks_exact_mut(4).zip(colors) {
-            slot.copy_from_slice(&color.to_be_bytes().map(|channel| f32::from(channel) / 255.));
+        for (i, color) in [self.look.tint, self.look.tone, self.look.darken].into_iter().enumerate() {
+            let start = 16 + i * 4;
+            out[start..start + 4].copy_from_slice(&color.to_be_bytes().map(|channel| f32::from(channel) / 255.));
         }
         out[28..].copy_from_slice(&self.levels);
         out

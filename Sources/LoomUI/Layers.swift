@@ -201,6 +201,7 @@ class LoomLayer: LoomMotionLayer {
     var playingHostIndex: Int?
     static var geometryGeneration = 0
     var hasEffectSublayers = false
+    var hasRipples = false
     var mayMove = false
     var hasFilters = false
     var pressTransform: CATransform3D?
@@ -706,13 +707,9 @@ final class TextRasterizer {
         let o = TextLayer.outset
         let at = TextLayer.origin(box, bounds: CGRect(origin: .zero, size: size), inset: inset, align: align)
         let pad = box.smoothFonts(at: scale) ? TextBox.inkPad + 1 : TextBox.inkPad
-        let minX = Int(((ink.minX + at.x + o.width) * scale).rounded(.down)) - pad
-        let maxX = Int(((ink.maxX + at.x + o.width) * scale).rounded(.up)) + pad
-        let minY = Int(((ink.minY + at.y + o.height) * scale).rounded(.down)) - pad
-        let maxY = Int(((ink.maxY + at.y + o.height) * scale).rounded(.up)) + pad
-        let mx = max(0, min(minX, pw - maxX)), my = max(0, min(minY, ph - maxY))
-        guard mx > 0 || my > 0, pw - 2 * mx > 0, ph - 2 * my > 0 else { return nil }
-        return (mx, my)
+        return InkPixelBox(x: InkPixelSpan(from: (ink.minX + at.x + o.width) * scale, to: (ink.maxX + at.x + o.width) * scale, pad: pad),
+                           y: InkPixelSpan(from: (ink.minY + at.y + o.height) * scale, to: (ink.maxY + at.y + o.height) * scale, pad: pad))
+            .margins(width: pw, height: ph)
     }
 
     static func raster(_ box: TextBox, color: CGColor, size: CGSize, scale: CGFloat, inset: Insets, align: Align, space: CGColorSpace) -> CGImage? {
@@ -747,10 +744,7 @@ final class TextRasterizer {
         if LoomBitmap.rowBytes(pw) * ph < LoomBitmap.ownedLimit, let ink = box.ink(), !ink.isEmpty {
             let at = TextLayer.origin(box, bounds: CGRect(origin: .zero, size: plan.size), inset: plan.inset, align: plan.align)
             let pad = box.smoothFonts(at: scale) ? TextBox.inkPad + 1 : TextBox.inkPad
-            let minY = Int(((ink.minY + at.y + o.height) * scale).rounded(.down)) - pad
-            let maxY = Int(((ink.maxY + at.y + o.height) * scale).rounded(.up)) + pad
-            let candidate = max(0, min(minY, ph - maxY))
-            if candidate > 0, ph - 2 * candidate > 0 { my = candidate }
+            my = InkPixelSpan(from: (ink.minY + at.y + o.height) * scale, to: (ink.maxY + at.y + o.height) * scale, pad: pad).margin(in: ph) ?? 0
         }
         return LoomBitmap.draw(width: pw, height: ph - 2 * my, space: plan.key.space) { ctx in
             ctx.translateBy(x: 0, y: CGFloat(ph - my))
@@ -2525,7 +2519,11 @@ final class ImageLayer: LoomLayer {
     private static let iconFadeKey = "loomIconFadeIn"
 
     weak var imageRenderer: Renderer?
-    var postponed: (key: SourceKey, resized: Bool)?
+    private var picture = LoomSourceImageState<CGImage>()
+    var postponed: (key: LoomSourceImageKey, resized: Bool)? {
+        get { picture.postponed }
+        set { picture.postponed = newValue }
+    }
 
     func updateViewportPriority(_ visible: Bool) -> Bool {
         request?.setViewportPriority(visible) == true
@@ -2560,32 +2558,8 @@ final class ImageLayer: LoomLayer {
         for comp in c.components ?? [] { v = v &* 1_000_003 &+ UInt64(max(0, min(1, comp)) * 65535) }
         return v
     }
-    struct SourceKey: Hashable {
-        let name: String
-        var width: CGFloat
-        var height: CGFloat
-        let scale: CGFloat
-        let options: LoomImageOptions?
-        var space: CGColorSpace? = nil
-        var tint: UInt64? = nil
-        var gray = false
-        var greyTint = false
-
-        var hasBakedBlur: Bool { (options?.blur ?? 0) > 0 }
-
-        func resized(to size: CGSize) -> SourceKey {
-            var key = self
-            key.width = size.width
-            key.height = size.height
-            return key
-        }
-
-        func differsOnlyInSize(from other: SourceKey) -> Bool {
-            self != other && self == other.resized(to: CGSize(width: width, height: height))
-        }
-    }
     private var plainKey: RenderKey?
-    private(set) var sourceKey: SourceKey?
+    var sourceKey: LoomSourceImageKey? { picture.key }
     private var sourceTint: CGColor?
 
     struct Fixed {
@@ -2611,14 +2585,10 @@ final class ImageLayer: LoomLayer {
     private var generation = 0
     private var deliveredNow = false
     private(set) var offersShown = true
-    private var firstName: String?
-    private var kept: (image: CGImage?, animated: Bool)?
-    private(set) var released = false
-    private var releasedThumbnail: CGImage?
-    private var fadesFromThumbnail = false
-    private(set) var swapFade: Double = 0
+    var released: Bool { picture.released }
+    var swapFade: Double { picture.swapFade }
 
-    var isSourceBacked: Bool { sourceKey != nil }
+    var isSourceBacked: Bool { picture.key != nil }
 
     var stateImage: String?
     var stateTint: CGColor?
@@ -2632,26 +2602,19 @@ final class ImageLayer: LoomLayer {
 
     func reset(keepContents: Bool = false) {
         endRequest()
-        postponed = nil
-        firstName = nil
-        kept = nil
+        picture = .init()
         if plainKey != nil, contentsCenter != ImageLayer.fullCenter { contentsCenter = ImageLayer.fullCenter }
         fixed = nil
         plainKey = nil
-        sourceKey = nil
         if !keepContents, contents != nil { contents = nil }
         bakesTransforms = false
         stateImage = nil
         stateTint = nil
         shownTint = nil
-        released = false
-        releasedThumbnail = nil
-        fadesFromThumbnail = false
-        swapFade = 0
     }
 
     var releasableImage: CGImage? {
-        guard isSourceBacked, !released, swapFade == 0, source != nil, let shown = contents else { return nil }
+        guard picture.canRelease, source != nil, let shown = contents else { return nil }
         let object = shown as AnyObject
         guard CFGetTypeID(object) == CGImage.typeID else { return nil }
         return (object as! CGImage)
@@ -2662,33 +2625,30 @@ final class ImageLayer: LoomLayer {
         endRequest()
         removeAnimation(forKey: "contents")
         contents = nil
-        released = true
-        releasedThumbnail = thumbnail
+        picture.release(showing: thumbnail)
         return true
     }
 
     func restoreContents() {
         guard released else { return }
-        let fallback = releasedThumbnail
-        released = false
-        releasedThumbnail = nil
+        let fallback = picture.restore()
         guard let e = owner, let source, source.handles(e.style.image) else {
             contents = fallback
             return
         }
         plainKey = nil
-        sourceKey = nil
+        picture.key = nil
         load(e, from: source, tint: sourceTint)
         guard contents == nil, let thumbnail = source.thumbnailImage(e.style.image, size: bounds.size, scale: contentsScale).map({ image in sourceTint.flatMap { ImageLayer.tinted(image, $0, grey: e.style.greyTint) } ?? (e.style.linearGray ? LoomLinearGray.image(image) : image) }) ?? fallback else { return }
         contents = thumbnail
-        fadesFromThumbnail = true
+        picture.fadesFromThumbnail = true
     }
 
     func reloadThemed(_ e: Element, theme: LoomTheme) {
         if let source, source.handles(stateImage ?? e.style.image) { return }
         fixed = nil
         plainKey = nil
-        sourceKey = nil
+        picture.key = nil
         configure(e, theme: theme)
     }
 
@@ -2757,28 +2717,22 @@ final class ImageLayer: LoomLayer {
             hasFilters = false
         }
         let space = sourceRasterSpace(e, source)
-        let k = SourceKey(name: name, width: size.width, height: size.height, scale: scale, options: transforms ? options : nil, space: space, tint: tint.map(ImageLayer.colorKey), gray: e.style.linearGray, greyTint: e.style.greyTint)
+        let k = LoomSourceImageKey(name: name, width: size.width, height: size.height, scale: scale, options: transforms ? options : nil, space: space, tint: tint.map(ImageLayer.colorKey), gray: e.style.linearGray, greyTint: e.style.greyTint)
         guard k != sourceKey else {
-            postponed = nil
+            picture.postponed = nil
             return
         }
         guard !postpones(k, from: source, tint: tint) else { return }
-        let recoloured = sourceKey.map { $0.gray != k.gray || $0.tint != k.tint || $0.greyTint != k.greyTint } ?? false
-        offersShown = sourceKey.map { $0.gray == k.gray && $0.greyTint == k.greyTint } ?? true
-        defer { offersShown = true }
         let sameContent = contents != nil && sourceKey.map { source.contentIdentity($0.name) == source.contentIdentity(name) } == true
-        let hideClearImage = k.hasBakedBlur && sourceKey?.hasBakedBlur != true
-        var resampling = sameContent && !hideClearImage && sourceKey?.scale != scale
-        let fade = resampling ? 0 : hostedSwapFade(e, to: name, sameContent: sameContent)
-        if isSourceBacked || plainKey != nil, !sameContent || hideClearImage { removeAnimation(forKey: "contents") }
+        let change = picture.change(to: k, hasPicture: contents != nil, sameContent: sameContent, crossfade: e.style.crossfadesHosted ? e.style.crossfade : nil)
+        offersShown = change.offersPicture
+        defer { offersShown = true }
+        if isSourceBacked || plainKey != nil, change.endsFade { removeAnimation(forKey: "contents") }
         if plainKey != nil, animation(forKey: "opacity")?.value(forKey: Self.iconFadeKey) as? Bool == true {
             removeAnimation(forKey: "opacity")
         }
-        let first = sourceKey?.name == name && !hideClearImage && !recoloured ? firstName : nil
-        reset(keepContents: !hideClearImage)
-        firstName = first
-        sourceKey = k
-        swapFade = fade
+        reset(keepContents: change.keepsPicture)
+        picture.start(change)
         sourceTint = tint
         guard size.width > 0, size.height > 0 else {
             contents = nil
@@ -2786,20 +2740,13 @@ final class ImageLayer: LoomLayer {
         }
         let handedOff = imageRenderer?.handedOffImage(for: k, source: source)
         if let previous = handedOff {
-            if fade > 0 {
-                crossfade(fade)
-                swapFade = 0
-            }
+            if let fade = picture.takeOver() { crossfade(fade) }
             contents = previous
-            firstName = name
         }
         let g = generation
         deliveredNow = false
         let deliver: (CGImage?, Bool) -> Void = { [weak self] image, animated in
-            guard let self = self, self.generation == g else { return }
-            guard image != nil || !resampling else { return }
-            let animated = animated && !resampling
-            resampling = false
+            guard let self = self, self.generation == g, let animated = self.picture.accept(hasImage: image != nil, animated: animated) else { return }
             let loading = LoomImageLoad.loading === self
             if loading {
                 self.deliveredNow = true
@@ -2823,33 +2770,25 @@ final class ImageLayer: LoomLayer {
         request = transforms ? source.loadImage(name, size: size, scale: scale, options: options, update: deliver) : source.loadImage(name, size: size, scale: scale, update: deliver)
         (LoomImageLoad.loading, LoomImageLoad.offered) = outer
         if request?.tracksViewportPriority == true { imageRenderer?.trackImagePriority(self) }
-        if !deliveredNow, handedOff == nil, !sameContent, fade == 0, generation == g, contents != nil { contents = nil }
+        if !deliveredNow, handedOff == nil, change.clearsWhilePending, generation == g, contents != nil { contents = nil }
     }
 
-    private func postpones(_ k: SourceKey, from source: LoomImageSource, tint: CGColor?) -> Bool {
-        guard let renderer = imageRenderer, renderer.postponesImages, k.space == nil, k.width > 0, k.height > 0 else { return false }
-        if k == postponed?.key { return true }
-        if let shown = sourceKey {
-            guard !released, k.differsOnlyInSize(from: shown) else { return false }
-        } else if contents != nil {
-            return false
-        } else if let previous = renderer.handedOffResize(for: k, source: source) {
-            contents = previous.contents
-            firstName = k.name
-            sourceKey = previous.key.resized(to: .zero)
-            sourceTint = tint
-        } else {
-            guard renderer.distantImagesResize, renderer.handedOffImage(for: k, source: source) == nil else { return false }
+    private func postpones(_ k: LoomSourceImageKey, from source: LoomImageSource, tint: CGColor?) -> Bool {
+        guard let renderer = imageRenderer, renderer.postponesImages else { return false }
+        switch picture.turn(of: k, hasPicture: contents != nil) {
+        case .loads: return false
+        case .waits: break
+        case .dependsOnHandoff:
+            if let previous = renderer.handedOffResize(for: k, source: source) {
+                contents = previous.contents
+                picture.borrow(previous.key, for: k)
+                sourceTint = tint
+            } else {
+                guard renderer.distantImagesResize, renderer.handedOffImage(for: k, source: source) == nil else { return false }
+            }
         }
-        if postponed == nil { renderer.postpone(self) }
-        postponed = (k, resized: sourceKey != nil)
+        if picture.wait(for: k) { renderer.postpone(self) }
         return true
-    }
-
-    private func hostedSwapFade(_ e: Element, to name: String, sameContent: Bool) -> Double {
-        guard e.style.crossfadesHosted, contents != nil, let shown = sourceKey?.name else { return 0 }
-        if shown == name { return swapFade }
-        return sameContent && swapFade == 0 ? 0 : e.style.crossfade
     }
 
     override func layoutSublayers() {
@@ -2858,22 +2797,12 @@ final class ImageLayer: LoomLayer {
     }
 
     func applyLoaded(_ image: CGImage?, animated: Bool) {
-        if owner?.style.holdsFirst == true, paintedContents != nil, let firstName, firstName == sourceKey?.name {
-            kept = (image, animated)
-            return
-        }
-        if image != nil { firstName = sourceKey?.name }
-        let fromThumbnail = fadesFromThumbnail
-        fadesFromThumbnail = false
-        let swapDuration = image == nil ? 0 : swapFade
-        if image != nil { swapFade = 0 }
-        if image != nil, let renderer = imageRenderer, renderer.imagesReleased { (renderer.hostView as? LoomView)?.rearmImageRelease() }
-        if image == nil {
-            removeAnimation(forKey: "contents")
-        } else if animated || fromThumbnail || swapDuration > 0 {
-            let fade = CABasicAnimation(keyPath: "contents")
-            fade.duration = swapDuration > 0 ? swapDuration : 0.2
-            add(fade, forKey: "contents")
+        switch picture.arrive(image, animated: animated, holdsFirst: owner?.style.holdsFirst == true && paintedContents != nil) {
+        case .held: return
+        case .cleared: removeAnimation(forKey: "contents")
+        case let .shown(fade):
+            if let renderer = imageRenderer, renderer.imagesReleased { (renderer.hostView as? LoomView)?.rearmImageRelease() }
+            if let fade { crossfade(fade) }
         }
         if animating {
             CATransaction.begin()
@@ -2956,10 +2885,7 @@ final class ImageLayer: LoomLayer {
         }
         if let source = source, source.handles(e.style.image) {
             load(e, from: source, tint: stateTint ?? ImageLayer.ownTint(e, theme: theme))
-            if !e.style.holdsFirst, let kept {
-                self.kept = nil
-                applyLoaded(kept.image, animated: false)
-            }
+            if !e.style.holdsFirst, let held = picture.letGo() { applyLoaded(held.image, animated: false) }
             return
         }
         bakesTransforms = false
@@ -3905,7 +3831,7 @@ final class ScrollLayer: LoomLayer {
 
     override func configure(_ e: Element, theme: LoomTheme) {
         let style = LoomScrollIndicator.style
-        indicator.backgroundColor = (theme.isDark ? style?.night : style?.day) ?? theme.color(nil, default: "secondary").copy(alpha: 0.6)
+        indicator.backgroundColor = (theme.isDark ? style?.night : style?.day) ?? LoomTheme.faded(theme.color(nil, default: "secondary"), to: 0.6)
         if !indicatorExpanded, indicator.cornerRadius != restingRadius { indicator.cornerRadius = restingRadius }
     }
 

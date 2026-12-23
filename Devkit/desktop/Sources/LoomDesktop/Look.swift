@@ -14,17 +14,25 @@ final class Look {
         case none
         case plain(Ink?, border: Double, Ink)
         case custom
+
+        var isSeen: Bool {
+            if case .none = self { return false }
+            return true
+        }
     }
 
     final class Text {
         let width: CGFloat
+        let ink: Ink?
         let content: Typesetter.Content
         let block: TextBlock
 
-        init(_ e: Element, _ type: Typesetter, width: CGFloat) {
+        init(_ e: Element, _ type: Typesetter, width: CGFloat, ink: Ink?) {
             self.width = width
-            content = type.content(e, drawing: true)
-            block = type.block(e, content: content, width: width)
+            self.ink = ink
+            let text = type.text(e, drawing: true, ink: ink)
+            content = text.content
+            block = type.block(e, text, width: width)
         }
     }
 
@@ -32,6 +40,7 @@ final class Look {
     let palette: Int
     let hidden: Bool
     let skipped: Bool
+    let cuts: Bool
     let groups: Bool
     let draws: Bool
     let clips: Bool
@@ -50,6 +59,7 @@ final class Look {
     var changes: ShownContent?
     let hasParticleOverlay: Bool
     var checkmark: Checkmark?
+    var linear: LinearBar?
 
     init(_ e: Element, _ palette: Palette, _ generation: Int) {
         let s = e.style, scrolls = e.kind.isScroll
@@ -59,7 +69,8 @@ final class Look {
         hidden = s.hidden
         let blending = s.blend
         blend = blending.isEmpty ? nil : Blend(blending)
-        skipped = s.hidden || s.maskContent || Blend.cuts(blending)
+        cuts = Blend.cuts(blending) && !s.hidden && !s.maskContent
+        skipped = s.hidden || s.maskContent || cuts
         groups = s.glassGroup >= 0
         draws = Self.draws(e.kind)
         clips = (s.clip || scrolls) && s.shadow == 0 && s.pathData.isEmpty
@@ -85,6 +96,7 @@ final class Look {
 
     private static func surface(_ e: Element, _ palette: Palette) -> Surface {
         let s = e.style
+        guard s.ripple == nil else { return .custom }
         guard e.kind != .textField, e.kind != .searchField, s.shadow <= 0, s.shadowStyle == .null, s.pathData.isEmpty, s.gradient == .null, s.backdrop == .null,
               s.borderSides == .null, s.dash == .null, s.mask == .null, s.shader == .null, s.pressColor == nil, s.hoverColor == nil else { return .custom }
         let ink: Ink?
@@ -109,12 +121,12 @@ final class Look {
         return radii
     }
 
-    func text(_ e: Element, _ type: Typesetter, width: CGFloat) -> Text {
-        if let text, text.width == width {
+    func text(_ e: Element, _ type: Typesetter, width: CGFloat, ink: Ink? = nil) -> Text {
+        if let text, text.width == width, text.ink == ink {
             type.keep(text.block)
             return text
         }
-        let made = Text(e, type, width: width)
+        let made = Text(e, type, width: width, ink: ink)
         text = made.content.marks.contains { $0.image != nil || $0.spoiler } ? nil : made
         return made
     }

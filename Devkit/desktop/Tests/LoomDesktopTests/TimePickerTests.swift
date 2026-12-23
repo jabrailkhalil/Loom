@@ -103,11 +103,11 @@ final class TimePickerTests: XCTestCase {
         XCTAssertEqual(last, ["hours": 23, "minutes": 59, "seconds": .null])
     }
 
-    func testADigitAfterZeroReplacesIt() throws {
+    func testADigitAfterZeroFillsTheField() throws {
         let screen = try open("[\"hours\": 9, \"minutes\": 5]")
         try click(screen, field: 0)
         type(screen, "047")
-        XCTAssertEqual(reported, ["0:5", "4:5", "23:5"])
+        XCTAssertEqual(reported, ["0:5", "4:5", "4:7"])
     }
 
     func testTabAndArrowsWrapAroundTheFields() throws {
@@ -254,6 +254,7 @@ final class TimePickerTests: XCTestCase {
     }
 
     func testADisabledPickerKeepsItsClicks() throws {
+        prepareDesktopText()
         for (disabled, x, expected) in [(true, 80, 0), (true, 150, 1), (false, 80, 0)] as [(Bool, CGFloat, Int)] {
             let screen = try Screen(document: LoomCompiler.compile("""
             HStack(spacing: 0) {

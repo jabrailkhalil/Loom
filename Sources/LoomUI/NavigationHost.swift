@@ -163,15 +163,7 @@ open class LoomController: NSObject {
     public static var onKeyWindowChange: ((LoomController, Bool) -> Void)?
     public static var onNavigationChange: ((LoomNavigationHost) -> Void)?
     public static var waitUntilReady: (LoomController, @escaping () -> Void) -> (() -> Void) = { controller, action in
-        if controller.didSetReady {
-            action()
-            return {}
-        }
-        let id = UUID()
-        controller.readyWaiters.append((id, action))
-        return { [weak controller] in
-            controller?.readyWaiters.removeAll { $0.0 == id }
-        }
+        controller.readiness.wait(action)
     }
 
     public var analyticsScreenId: String?
@@ -183,8 +175,11 @@ open class LoomController: NSObject {
     public var _frameRect: NSRect
     public private(set) var currentSize: NSSize = .zero
     public var onDeinit: (() -> Void)? = nil
-    public var didSetReady = false
-    private var readyWaiters: [(UUID, () -> Void)] = []
+    private let readiness = LoomScreenReadiness()
+    public var didSetReady: Bool {
+        get { readiness.isReady }
+        set { readiness.isReady = newValue }
+    }
 
     open var view: NSView {
         if _view == nil { loadView() }
@@ -204,13 +199,7 @@ open class LoomController: NSObject {
     }
 
     open func readyOnce() {
-        if !didSetReady {
-            didSetReady = true
-            Self.onReady?(self)
-            let waiters = readyWaiters
-            readyWaiters.removeAll()
-            for (_, action) in waiters { action() }
-        }
+        readiness.finish { Self.onReady?(self) }
     }
 
     @objc private func viewFrameChanged() {
@@ -486,7 +475,7 @@ public extension LoomView {
 }
 
 open class LoomScreenHost: LoomController {
-    public internal(set) var page: LoomPage?
+    public internal(set) var page: LoomPage<NSView>?
     weak var pageContent: LoomView? {
         didSet {
             navigationBarSurface = nil
@@ -792,13 +781,13 @@ open class LoomNavigationHost: LoomScreenHost {
         }
     }
 
-    func existingContainerOf(_ screen: LoomScreenHost) -> LoomPage? {
+    func existingContainerOf(_ screen: LoomScreenHost) -> LoomPage<NSView>? {
         guard screen.navigationController === self, var page = screen.page, screen.pageContent?.superview === page.view else { return nil }
         page.metrics = LoomPageMetrics(keepLeft: screen.stake.keepLeft, insetLeft: screen.insets.left, fullSlide: screen.fullSlideAnimation, opaque: screen.isOpaque)
         return page
     }
 
-    private func containerOf(_ screen: LoomScreenHost) -> LoomPage {
+    private func containerOf(_ screen: LoomScreenHost) -> LoomPage<NSView> {
         if let page = existingContainerOf(screen), let content = screen.pageContent {
             if screen.view.superview !== content {
                 content.addSubview(screen.view, positioned: .below, relativeTo: screen.navigationBarSurface)
@@ -814,7 +803,7 @@ open class LoomNavigationHost: LoomScreenHost {
         root.layer?.masksToBounds = false
         content.autoresizesSubviews = false
         if #available(macOS 10.15, *) { content.layer?.cornerCurve = .continuous }
-        let page = LoomPage(view: root, backdrop: NavigationBackdropHost.make?(.zero) ?? NavigationBarStyle.surface(), opaque: screen.isOpaque)
+        let page = LoomPage<NSView>(view: root, backdrop: NavigationBackdropHost.make?(.zero) ?? NavigationBarStyle.surface(), opaque: screen.isOpaque)
         screen.page = page
         page.backdrop.background = screen.backdorColor
         if let mode = screen.bgMode { (page.backdrop as? any NavigationBackdropSurface)?.backgroundMode = mode }
@@ -843,8 +832,8 @@ open class LoomNavigationHost: LoomScreenHost {
         return NavigationPageFrame(mode, stage: stage, page: screen.pageTraits, top: top, fullSlide: fullSlide)
     }
 
-    @discardableResult private func place(_ screen: LoomScreenHost, _ plan: NavigationPageFrame, updating existing: LoomPage? = nil,
-                                          transition: ContainedViewLayoutTransition = .immediate) -> LoomPage {
+    @discardableResult private func place(_ screen: LoomScreenHost, _ plan: NavigationPageFrame, updating existing: LoomPage<NSView>? = nil,
+                                          transition: ContainedViewLayoutTransition = .immediate) -> LoomPage<NSView> {
         let page = existing ?? containerOf(screen)
         let rect = plan.placed(over: existing?.view.frame) {
             LoomNavigationStage.pageX($0.minX, width: $0.width, in: containerView.frame.width)
@@ -915,7 +904,7 @@ open class LoomNavigationHost: LoomScreenHost {
 
     private(set) var headerOverflow: CGFloat = 0
 
-    private var loomHeaders: [LoomNavigationStage.Header] {
+    private var loomHeaders: [LoomNavigationStage.Header<NSView>] {
         headers.ordered.map { .init(view: $0.surface, height: $0.height, realHeight: $0.realHeight) }
     }
 
@@ -956,7 +945,7 @@ open class LoomNavigationHost: LoomScreenHost {
         )
     }
 
-    private static func release(_ container: LoomPage, of controller: LoomScreenHost) {
+    private static func release(_ container: LoomPage<NSView>, of controller: LoomScreenHost) {
         container.view.removeFromSuperview()
         if controller.isLoaded(), controller.view.superview?.superview === container.view {
             controller.view.removeFromSuperview()
@@ -1233,9 +1222,7 @@ open class LoomNavigationHost: LoomScreenHost {
 
     func navigationIsCovered(in window: NSWindow) -> Bool {
         if !window.sheets.isEmpty || LoomView.windowBridge.blocksNavigationSwipe(window) || LoomMenuPresenter.isShown { return true }
-        let presented = LoomDocumentModal.presented
-        if let modal, presented.last(where: { $0.presentingWindow === window && $0.content != nil }) === modal { return false }
-        return presented.contains { $0.isPresented(in: window) }
+        return modalsCoverNavigation(LoomDocumentModal.presented, inside: modal, showsContent: { $0.presentingWindow === window && $0.content != nil }, covers: { $0.isPresented(in: window) })
     }
 
     open override func viewDidAppear(_ animated: Bool) {

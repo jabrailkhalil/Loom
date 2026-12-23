@@ -4,6 +4,7 @@ import Foundation
 enum Desktop {
     static var screen: Screen?
     static var steps: [Options.Step] = []
+    static var element: String?
     static var ahead = 0.0
     static var back: (() -> Bool)?
     static var draw: ((Double) -> Void)?
@@ -12,7 +13,8 @@ enum Desktop {
 
     static func run(_ screen: Screen, _ options: Options) throws -> Bool {
         Desktop.screen = screen
-        steps = options.steps
+        steps = screen.fixtureSteps + options.steps
+        element = options.element
         let width = Float(screen.initialSize.width), height = Float(screen.initialSize.height)
         listen()
         GlassHost.capturing = options.shot != nil
@@ -23,7 +25,12 @@ enum Desktop {
             problem = nil
             let captured = loom_host_capture(shot, width, height, Float(options.scale), { frame($0, $1, $2, $3) }, { mouse($0, $1, $2, $3, $4, $5) },
                                          { scroll($0, $1, $2, $3, $4) }, { key($0, $1, $2) }, { index in
-                guard Int(index) < Desktop.steps.count else { return false }
+                deliverReplies()
+                guard Int(index) < Desktop.steps.count else {
+                    if Int(index) == Desktop.steps.count, index > 0 { return true }
+                    cutPicture()
+                    return false
+                }
                 perform(Desktop.steps[Int(index)])
                 return true
             })
@@ -103,6 +110,21 @@ func listen() {
 }
 
 #if LOOM_CAPTURE
+private func deliverReplies() {
+    for _ in 0..<4 { _ = RunLoop.main.run(mode: .default, before: .distantPast) }
+}
+
+func cutPicture() {
+    guard let id = Desktop.element, let screen = Desktop.screen else { return }
+    do {
+        let cut = try screen.elementCut(id, scale: GlassHost.scale)
+        loom_host_cut(UInt32(cut.x), UInt32(cut.y), UInt32(cut.width), UInt32(cut.height))
+    } catch {
+        loom_host_cut(0, 0, 0, 0)
+        Desktop.problem = Desktop.problem ?? error
+    }
+}
+
 func perform(_ step: Options.Step) {
     func press(_ x: Double, _ y: Double, _ secondary: Bool) {
         for kind: UInt32 in 0...2 { loom_host_send_mouse(kind, Float(x), Float(y), secondary, 1) }
@@ -130,6 +152,11 @@ func perform(_ step: Options.Step) {
     case let .preedit(text, start, end): loom_host_send_text(1, text, start, end)
     case let .commit(text): loom_host_send_text(0, text, .max, .max)
     case let .key(name): if !loom_host_send_key(HostKeystroke.name(name), false) { Log.warn("unknown key \(name)") }
+    case let .handle(name, arguments):
+        if Desktop.screen?.runtime.handle(name, arguments) == false { Desktop.problem = Desktop.problem ?? Failure("unknown handler \(name)") }
+    case let .fill(id, text):
+        if Desktop.screen?.fill(id, text) == false { Desktop.problem = Desktop.problem ?? Failure("cannot type into #\(id)") }
+    case let .scrollFirst(distance): Desktop.screen?.scrollFirst(by: distance)
     case let .files(x, y, paths, released): loom_host_send_files(Float(x), Float(y), paths.joined(separator: "\n"), released)
     case let .wait(seconds):
         Desktop.ahead += seconds

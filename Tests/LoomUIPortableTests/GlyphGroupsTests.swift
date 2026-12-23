@@ -40,6 +40,24 @@ final class GlyphGroupsTests: XCTestCase {
                        [NSRange(location: 0, length: 1), NSRange(location: 1, length: 3), NSRange(location: 4, length: 1), NSRange(location: 5, length: 1)])
     }
 
+    func testRepeatedAndReorderedGroupsUseTheNextDistinctTextOffset() {
+        let text = "office" as NSString
+        let groups = Array(LoomGlyphGroups([4, 1, 0, 1, 5], in: text))
+        XCTAssertEqual(LoomGlyphGroup.ranges(of: groups, runEnd: 6, in: text), [
+            NSRange(location: 4, length: 1), NSRange(location: 1, length: 3),
+            NSRange(location: 0, length: 1), NSRange(location: 1, length: 3),
+            NSRange(location: 5, length: 1)
+        ])
+    }
+
+    func testLongReorderedRunPreservesGlyphOrderAndLigatureLengths() {
+        let text = String(repeating: "fi", count: 100) as NSString
+        let offsets = (0..<100).map { (($0 * 37) % 100) * 2 } + [0]
+        let groups = Array(LoomGlyphGroups(offsets, in: text))
+        XCTAssertEqual(LoomGlyphGroup.ranges(of: groups, runEnd: text.length, in: text),
+                       offsets.map { NSRange(location: $0, length: 2) })
+    }
+
     func testLastLigatureEndsWithItsRunInBothDirections() {
         let text = "xffi yy" as NSString
         XCTAssertEqual(LoomGlyphGroup.ranges(of: [LoomGlyphGroup(location: 0, glyphs: 0 ..< 1), LoomGlyphGroup(location: 1, glyphs: 1 ..< 2)], runEnd: 4, in: text),
@@ -55,9 +73,8 @@ final class GlyphGroupsTests: XCTestCase {
     }
 
     func testExtentCoversGlyphsInAnyOrder() {
-        let positions = [CGPoint(x: 0, y: 0), CGPoint(x: 20, y: 0), CGPoint(x: 12, y: 0)]
-        let advances = [CGSize(width: 12, height: 0), CGSize(width: 5, height: 0), CGSize(width: 8, height: 0)]
-        XCTAssertEqual(LoomLineExtent(of: 1 ..< 3, positions: positions, advances: advances), LoomLineExtent(minX: 12, maxX: 25))
-        XCTAssertEqual(LoomLineExtent(of: 0 ..< 1, positions: positions, advances: advances), LoomLineExtent(minX: 0, maxX: 12))
+        let glyphs = [LoomRunGlyph(index: 0, x: 0, advance: 12), LoomRunGlyph(index: 2, x: 20, advance: 5), LoomRunGlyph(index: 1, x: 12, advance: 8)]
+        XCTAssertEqual(LoomLineExtent(of: glyphs[1 ..< 3]), LoomLineExtent(minX: 12, maxX: 25))
+        XCTAssertEqual(LoomLineExtent(of: glyphs[0 ..< 1]), LoomLineExtent(minX: 0, maxX: 12))
     }
 }

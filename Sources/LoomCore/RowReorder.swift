@@ -25,15 +25,22 @@ public extension Element {
         isLazy ? row.locals.last?.asInt : children.firstIndex { $0 === row }
     }
 
-    func movableRange(around index: Int) -> ClosedRange<Int>? {
+    func movableRange(around index: Int, reach: Int = .max) -> ClosedRange<Int>? {
         if let rows = lazyRows {
             guard index >= 0, index < rowCount, let row = rows[index], row.isMovableRow else { return nil }
-            let (start, header) = gridSectionStart(index)
-            guard !header else { return nil }
-            let end = sectionRows?.first { $0 > index }.map { $0 - 1 } ?? rowCount - 1
+            var start = 0, end = rowCount - 1
+            if let headers = sectionRows, !headers.isEmpty {
+                let next = headers.upperBound(of: index)
+                if next > 0 {
+                    let header = headers[next - 1]
+                    guard header != index else { return nil }
+                    start = header + 1
+                }
+                if next < headers.count { end = headers[next] - 1 }
+            }
             var low = index, high = index
-            while low > start, let row = rows[low - 1], row.isMovableRow { low -= 1 }
-            while high < end, let row = rows[high + 1], row.isMovableRow { high += 1 }
+            while low > start, index - low < reach, let row = rows[low - 1], row.isMovableRow { low -= 1 }
+            while high < end, high - index < reach, let row = rows[high + 1], row.isMovableRow { high += 1 }
             if low > start, rows[low - 1] == nil { low = start }
             if high < end, rows[high + 1] == nil { high = end }
             return low...high
@@ -41,8 +48,8 @@ public extension Element {
         let rows = children
         guard rows.indices.contains(index), rows[index].isMovableRow else { return nil }
         var low = index, high = index
-        while low > 0, rows[low - 1].isMovableRow { low -= 1 }
-        while high < rows.count - 1, rows[high + 1].isMovableRow { high += 1 }
+        while low > 0, index - low < reach, rows[low - 1].isMovableRow { low -= 1 }
+        while high < rows.count - 1, high - index < reach, rows[high + 1].isMovableRow { high += 1 }
         return low...high
     }
 

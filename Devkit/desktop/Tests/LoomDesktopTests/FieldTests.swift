@@ -40,6 +40,19 @@ final class FieldTests: XCTestCase {
         return screen
     }
 
+    func testLinesPastedIntoAOneLineFieldKeepASpaceBetweenThem() throws {
+        prepareDesktopText()
+        for (limit, expected) in [("", "one two three"), (".lineLimit(4)", "one\ntwo\n\nthree\n")] {
+            let document = try LoomCompiler.compile("VStack { TextField(\"Name\").id(\"name\")\(limit) }"), size = CGSize(width: 300, height: 200)
+            let screen = try Screen(document: document, title: "", size: size, state: [:])
+            screen.frame(size, scale: 1, time: 0)
+            XCTAssertTrue(screen.focus(on: "name"))
+            screen.frame(size, scale: 1, time: 0)
+            screen.paste("one\r\ntwo\n\nthree\n")
+            XCTAssertEqual(screen.painter.field?.edit.text, expected)
+        }
+    }
+
     func testExternalReplacementBringsTheCaretBackIntoView() throws {
         let image = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
         defer { try? FileManager.default.removeItem(at: image) }
@@ -88,6 +101,7 @@ final class FieldTests: XCTestCase {
     }
 
     func testFieldEmptiedByItsDocumentShowsItsStart() throws {
+        prepareDesktopText()
         let document = try LoomCompiler.compile("""
         state text = ""
         on clear() { text = "" }
@@ -548,7 +562,7 @@ final class FieldTests: XCTestCase {
 
     func testARightToLeftFieldStartsAtTheRight() throws {
         try startTextSystem()
-        for (options, start) in [("", 8.0), (".lineLimit(3)", 8), (".padding(leading: 30)", 30), (".padding(trailing: 30)", 8)] {
+        for (options, start) in [("", 10.0), (".lineLimit(3)", 10), (".padding(leading: 30)", 30), (".padding(trailing: 30)", 10)] {
             let document = try LoomCompiler.compile("state note = \"one\"\nVStack { TextField(\"Note\", text: $note)\(options).background(.surface).id(\"note\").frame(width: 160) }")
             let size = CGSize(width: 200, height: 40)
             let screen = try Screen(document: document, title: "", size: size, state: [:], rightToLeft: true)
@@ -567,6 +581,36 @@ final class FieldTests: XCTestCase {
             screen.key("backspace", modifiers: 0)
             XCTAssertEqual(caret().maxX, 160 - start, accuracy: 1, options)
         }
+    }
+
+    func testAParagraphStartsAtTheEdgeOfItsLanguageAndTheArrowsFollowIt() throws {
+        try startTextSystem()
+        let document = try LoomCompiler.compile("state note = \"\"\nVStack { TextField(\"Note\", text: $note).lineLimit(4).background(.surface).id(\"note\").frame(width: 160) }")
+        let size = CGSize(width: 200, height: 120), screen = try Screen(document: document, title: "", size: size, state: [:])
+        screen.frame(size, scale: 1, time: 0)
+        XCTAssertTrue(screen.focus(on: "note"))
+        screen.type("שלום\nabc\nמה")
+        screen.frame(size, scale: 1, time: 0.1)
+        let field = try XCTUnwrap(screen.painter.field), element = try XCTUnwrap(field.element)
+        func layout() -> FieldLayout { FieldLayout(element, screen.type, field: field, texts: screen.painter.texts) }
+        func x(_ offset: Int) -> CGFloat { layout().caret(offset).minX }
+        XCTAssertEqual(x(0), 149, accuracy: 1.5)
+        XCTAssertLessThan(x(4), x(1))
+        XCTAssertEqual(x(5), 10, accuracy: 1.5)
+        XCTAssertEqual(x(9), 149, accuracy: 1.5)
+        XCTAssertEqual(field.edit.caret, 11)
+        screen.key("left", modifiers: 0)
+        XCTAssertEqual(field.edit.caret, 11)
+        screen.key("right", modifiers: 0)
+        XCTAssertEqual(field.edit.caret, 10)
+        screen.key("right", modifiers: 1)
+        XCTAssertEqual(field.edit.selection, 9..<10)
+        let selected = try XCTUnwrap(layout().rects(9..<10).first)
+        XCTAssertEqual(selected.minX, x(10), accuracy: 0.6)
+        XCTAssertEqual(selected.maxX, 151, accuracy: 1.5)
+        field.edit.place(6)
+        screen.key("left", modifiers: 0)
+        XCTAssertEqual(field.edit.caret, 5)
     }
 
     func testDraggingAfterADoubleClickSelectsWholeWords() throws {

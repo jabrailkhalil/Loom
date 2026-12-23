@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
+mod process;
+mod sound;
 mod video;
+
+pub use sound::{SOUND_RATE, decode_sound};
 
 use flate2::read::GzDecoder;
 use image::{
@@ -316,6 +320,13 @@ pub fn loom_media_height(id: u64) -> u32 {
 #[ffi_export]
 pub fn loom_media_frame_count(id: u64) -> u32 {
     get(id).map_or(0, |m| m.starts.len() as u32)
+}
+
+#[ffi_export]
+pub fn loom_media_frame_start(id: u64, index: u32) -> f64 {
+    get(id)
+        .and_then(|m| m.starts.get(index as usize).map(|start| *start as f64 / SECOND as f64))
+        .unwrap_or(0.0)
 }
 
 #[ffi_export]

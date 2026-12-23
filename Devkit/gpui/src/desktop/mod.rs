@@ -22,6 +22,7 @@ mod field;
 mod files;
 mod glass;
 mod glide;
+mod group;
 mod idle;
 #[cfg(target_os = "linux")]
 mod launcher;
@@ -42,9 +43,17 @@ mod notify_icon;
 mod player;
 #[cfg(target_os = "linux")]
 mod portal;
+#[cfg(target_os = "windows")]
+mod processes;
+#[cfg(target_os = "windows")]
+mod protection;
 mod scroll;
+#[cfg(target_os = "linux")]
+mod secrets;
 mod shader;
 mod shield;
+#[cfg(target_os = "linux")]
+mod sound_player;
 #[cfg(target_os = "windows")]
 mod sounds;
 mod stage;
@@ -60,6 +69,7 @@ mod toasts;
 mod trace;
 #[cfg(target_os = "linux")]
 mod tray;
+mod turn;
 #[cfg(target_os = "windows")]
 mod transport;
 mod window;

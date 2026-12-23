@@ -131,12 +131,12 @@ pub fn loom_image_blur(
     let soft = STORE.with_borrow_mut(|s| {
         let index = id.wrapping_sub(1);
         let media = s.items.get_mut(index as usize)?;
-        if media.handle == 0 {
+        if media.handle == 0 && media.pixels.is_none() {
             return None;
         }
         media.softens = true;
         let tick = playback_tick(time, media.duration);
-        if media.wanted.is_none() && !media.failed && (media.pixels.is_none() || media.tick != tick) {
+        if media.needs(tick) {
             media.wanted = Some(tick);
             submit(Job::Frame(s.generation, index, media.handle, tick, true));
         }

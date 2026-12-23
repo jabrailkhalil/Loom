@@ -2256,6 +2256,18 @@ struct Codegen {
             props.append(Prop(.glyphRange, try propValue(.list([from, to]), scope)))
         case "snapshotSource":
             props.append(Prop(.snapshotSource, try snapshotSourceValue(m.args, scope: scope, loc: m.loc)))
+        case "rowPin":
+            var fields: [(String, ExprAST)] = []
+            for a in m.args {
+                guard case let .expr(e) = a.value, let label = a.label, Codegen.rowPinLabels.contains(label) else {
+                    throw error("rowPin takes id:, from:, to: or until:, line:, edge:, top:, bottom: and level:", a.loc ?? m.loc)
+                }
+                if label == "edge", case let .enumCase(c, _) = e, c != "top", c != "bottom" { throw error("rowPin edge is .top or .bottom", a.loc ?? m.loc) }
+                fields.append((label, e))
+            }
+            if fields.contains(where: { $0.0 == "to" }), fields.contains(where: { $0.0 == "until" }) { throw error("rowPin ends at to: or before until:, not both", m.loc) }
+            guard fields.contains(where: { $0.0 == "from" }) else { throw error("rowPin needs the key of its first row: rowPin(from: row.k)", m.loc) }
+            props.append(Prop(.rowPin, try propValue(.record(fields), scope)))
         case "flightTarget":
             var fields: [(String, ExprAST)] = []
             for (i, a) in m.args.enumerated() {
@@ -2327,6 +2339,9 @@ struct Codegen {
                 if !rest.contains(where: { $0.label == "color" || $0.label == nil }) { props.append(Prop(.borderColor, .constant("separator"))) }
                 m.args = rest
                 if rest.isEmpty { return }
+            } else if !m.args.isEmpty, !m.args.enumerated().contains(where: { $0.element.label == "width" || ($0.element.label == nil && $0.offset > 0) }),
+                      !props.contains(where: { $0.key == .borderWidth || $0.key == .borderSides }) {
+                props.append(Prop(.borderWidth, .constant(1)))
             }
             try modifierArguments(m, props: &props, scope: scope)
         case "animation", "keyframes", "colorAnimation":
@@ -2471,6 +2486,7 @@ struct Codegen {
 
     static let audioSpatialModes: Set<String> = ["panning", "hrtf"]
 
+    static let rowPinLabels: Set<String> = ["id", "from", "to", "until", "line", "edge", "top", "bottom", "level"]
     static let loadMoreLabels: Set<String> = ["id", "threshold", "hasMore", "loading", "token", "enabled"]
 
     static let revealLabels: Set<String> = ["leading", "trailing", "trailingInset", "style", "surface", "surfaceRadius", "surfaceInset", "edge", "drag"]

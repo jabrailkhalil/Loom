@@ -559,6 +559,7 @@ private func mutateStyleBox<Box: StyleValueBox>(_ box: inout Box?, _ body: (inou
     var onDisappear: Int32? = nil
     var flightSource: String = ""
     var flightTarget: Value = .null
+    var rowPin: Value = .null
     var onFlight: Int32? = nil
     var embedState: Value = .null
     var symbol: Value = .null
@@ -2463,6 +2464,11 @@ public struct Style: Hashable {
         get { rare?.v.flightTarget ?? .null }
         set { mutateRare { $0.flightTarget = newValue } }
     }
+
+    public var rowPin: Value {
+        get { rare?.v.rowPin ?? .null }
+        set { mutateRare { $0.rowPin = newValue } }
+    }
     public var onFlight: Int32? {
         get { rare?.v.onFlight }
         set { mutateRare { $0.onFlight = newValue } }
@@ -2807,7 +2813,7 @@ public struct Style: Hashable {
     public var needsLayer: Bool {
         if background != nil || opacity < 1 || clip { return true }
         guard let b = rare else { return false }
-        if flightTargetId != nil { return true }
+        if flightTargetId != nil || b.v.rowPin != .null { return true }
         if b.v.borderWidth > 0 || b.v.shadow > 0 || b.v.scale != 1 || b.v.scaleX != 1 || b.v.scaleY != 1 || b.v.rotation != 0 || b.v.offsetX != 0 || b.v.offsetY != 0 || b.v.animation > 0 { return true }
         if let i = b.v.interact, i.v.pressColor != nil || i.v.hoverColor != nil || i.v.ripple != nil || i.v.pressScale != 1 { return true }
         if let m = b.v.motion, m.v.colorCurve != nil || (!m.v.transition.isEmpty && m.v.transition != "none") || m.v.keyframes != nil || !m.v.matchedGeometry.isEmpty || m.v.zIndex != 0 { return true }
@@ -2950,6 +2956,11 @@ public struct Style: Hashable {
         return d == .infinity ? .infinity : CGFloat(max(-LoomRuntimeLimits.coordinate, min(LoomRuntimeLimits.coordinate, d)))
     }
 
+    static func number(_ v: Value) -> Double? {
+        guard let d = v.asDouble, !d.isNaN else { return nil }
+        return d
+    }
+
     static func finite(_ v: Value) -> CGFloat? {
         guard let d = v.asDouble, d.isFinite else { return nil }
         return CGFloat(max(-LoomRuntimeLimits.coordinate, min(LoomRuntimeLimits.coordinate, d)))
@@ -2998,9 +3009,9 @@ public struct Style: Hashable {
             textAlign = Align(v, default: .start)
             naturalTextAlignment = v.text == "natural"
         case .image: image = v.text
-        case .value: value = v.asDouble ?? 0
-        case .minValue: minValue = v.asDouble ?? 0
-        case .maxValue: maxValue = v.asDouble ?? 1
+        case .value: value = Style.number(v) ?? 0
+        case .minValue: minValue = Style.number(v) ?? 0
+        case .maxValue: maxValue = Style.number(v) ?? 1
         case .placeholder: placeholder = v.text
         case .columns:
             columns = max(1, min(64, v.asInt ?? 2))
@@ -3144,10 +3155,10 @@ public struct Style: Hashable {
         case .pager: pager = v.isTruthy
         case .elastic: elastic = LoomElastic(v)
         case .position: position = v == .null ? nil : v.asDouble.flatMap { $0.isFinite ? $0 : nil }
-        case .lineWidth: lineWidth = v == .null ? nil : v.asDouble.map { CGFloat($0) }
+        case .lineWidth: lineWidth = v.asCoordinate
         case .knob: knob = Style.finite(v).flatMap { $0 > 0 ? CGFloat($0) : nil }
         case .origin: origin = Style.finite(v).map { Double($0) }
-        case .step: step = v == .null ? nil : v.asDouble
+        case .step: step = Style.number(v)
         case .accessibilityAction:
             if let names = v.asList {
                 accessibilityActions = names.map { $0.text }
@@ -3162,14 +3173,14 @@ public struct Style: Hashable {
         case .cancelIcon: cancelIcon = v.asString ?? ""
         case .iconOffset:
             let l = v.asList ?? []
-            iconOffset = CGPoint(x: CGFloat(l.first?.asDouble ?? 0), y: CGFloat(l.dropFirst().first?.asDouble ?? 0))
-        case .inset: inset = CGFloat(v.asDouble ?? 0)
+            iconOffset = CGPoint(x: l.first?.asCoordinate ?? 0, y: l.dropFirst().first?.asCoordinate ?? 0)
+        case .inset: inset = v.asCoordinate ?? 0
         case .cutout: cutout = v.isTruthy
         case .animated: animated = v.isTruthy
         case .force: force = v.isTruthy
         case .loading: loading = v.isTruthy
         case .badge:
-            let l = (v.asList ?? []).map { CGFloat($0.asDouble ?? 0) }
+            let l = (v.asList ?? []).map { $0.asCoordinate ?? 0 }
             badge = l.count == 4 ? CGRect(x: l[0], y: l[1], width: l[2], height: l[3]) : nil
         case .ceilShares: ceilShares = v.isTruthy
         case .aboveNatives:
@@ -3321,6 +3332,7 @@ public struct Style: Hashable {
         case .onAppear, .onDisappear, .onFlight: break
         case .flightSource: flightSource = v.text
         case .flightTarget: flightTarget = v
+        case .rowPin: rowPin = v
         case .embedState: embedState = v
         case .symbol: symbol = v
         case .changeOf, .onChangeOf: break

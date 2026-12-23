@@ -225,10 +225,7 @@ extension LoomView {
     }
 }
 
-final class LoomDropSession {
-    let contents: LoomDropContents
-    var targets = LoomDropTargets()
-
+extension LoomDropContents {
     init(_ board: NSPasteboard) {
         let types = Set(board.types ?? [])
         var fileURLPaths: [String] = []
@@ -236,11 +233,11 @@ final class LoomDropSession {
             fileURLPaths = urls.map { $0.path }
         }
         var legacyFilenames: [String] = []
-        if fileURLPaths.isEmpty, types.contains(LoomDropSession.filenames), let list = board.propertyList(forType: LoomDropSession.filenames) as? [String] {
+        if fileURLPaths.isEmpty, types.contains(LoomDropContents.filenames), let list = board.propertyList(forType: LoomDropContents.filenames) as? [String] {
             legacyFilenames = list
         }
         let hasString = types.contains(.string)
-        contents = LoomDropPlan.makeContents(
+        self = LoomDropPlan.makeContents(
             fileURLPaths: fileURLPaths,
             legacyFilenames: legacyFilenames,
             hasImageType: types.contains(.tiff) || types.contains(.png),
@@ -292,14 +289,12 @@ extension LoomView {
     }
 
     func syncDropShield() {
-        var union = CGRect.null
-        var kinds: UInt8 = 0
+        var plan = LoomDropShieldPlan()
         for anchor in renderer.raised.values {
-            guard let e = anchor.element, e.rendered, e.style.onDrop != nil || e.style.onDropHover != nil, !e.style.disabled, !e.style.hidden else { continue }
-            union = union.union(rect(of: e))
-            kinds |= e.style.dropKinds
+            guard let e = anchor.element, LoomDropShieldPlan.covers(e) else { continue }
+            plan.cover(rect(of: e), kinds: e.style.dropKinds)
         }
-        guard let area = LoomDropPlan.clampedShieldArea(union: union, bounds: bounds) else {
+        guard let area = plan.area(in: bounds) else {
             if let shield = dropShield {
                 dropShield = nil
                 shield.unregisterDraggedTypes()
@@ -315,10 +310,10 @@ extension LoomView {
             shield.owner = self
             dropShield = shield
         }
-        if shield.kinds != kinds {
-            shield.kinds = kinds
+        if shield.kinds != plan.kinds {
+            shield.kinds = plan.kinds
             shield.unregisterDraggedTypes()
-            shield.registerForDraggedTypes(LoomDropSession.types(kinds))
+            shield.registerForDraggedTypes(LoomDropContents.types(plan.kinds))
         }
         if shield.frame != area { shield.frame = area }
         if shield.superview !== self || subviews.last !== shield { addSubview(shield, positioned: .above, relativeTo: nil) }
@@ -327,45 +322,26 @@ extension LoomView {
     func registerDropTypesIfNeeded() {
         guard runtime.dropTargets, !dropRegistered else { return }
         dropRegistered = true
-        registerForDraggedTypes(LoomDropSession.types)
-    }
-
-    @discardableResult
-    private func retarget(_ session: LoomDropSession, at p: CGPoint?) -> Bool {
-        let kinds = session.contents.kinds
-        let top = p.flatMap { hit(runtime.root, $0, { LoomDropTargets.accepts($0, kinds: kinds) })?.0 }
-        let (left, entered) = session.targets.move(to: LoomDropTargets.chain(from: top, kinds: kinds))
-        let arguments = session.contents.hoverArguments(revealed: trust >= .app)
-        for e in left {
-            if let action = e.style.onDropHover { runtime.perform(action: action, on: e, arguments: [.bool(false)] + arguments) }
-        }
-        for e in entered {
-            if let action = e.style.onDropHover { runtime.perform(action: action, on: e, arguments: [.bool(true)] + arguments) }
-        }
-        return !left.isEmpty || !entered.isEmpty
+        registerForDraggedTypes(LoomDropContents.types)
     }
 
     private func dragOperation(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard let session = dropSession, session.contents.kinds != 0 else { return [] }
+        guard let session = dropSession else { return [] }
         let p = convert(sender.draggingLocation, from: nil)
-        if retarget(session, at: p) {
-            updateNow()
-            if retarget(session, at: p) { updateNow() }
-        }
-        return LoomDropPlan.shouldShowCopyOperation(hasTargets: !session.targets.isEmpty) ? .copy : []
+        return session.hover(in: runtime, over: { hit(runtime.root, p, session.accepts)?.0 }, relayout: updateNow) ? .copy : []
     }
 
     private func endDropSession() {
         guard let session = dropSession else { return }
         dropSession = nil
-        if retarget(session, at: nil) { updateNow() }
+        if session.move(over: nil, in: runtime) { updateNow() }
     }
 
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         if let host = hostDropTarget(for: sender.draggingPasteboard) { return host.update(sender) }
         if let operation = documentTextInput?.dragOperation(sender, at: convert(sender.draggingLocation, from: nil)) { return operation }
         endDropSession()
-        dropSession = LoomDropSession(sender.draggingPasteboard)
+        dropSession = LoomDropSession(LoomDropContents(sender.draggingPasteboard))
         return dragOperation(sender)
     }
 
@@ -400,13 +376,9 @@ extension LoomView {
         }
         guard let session = dropSession else { return false }
         let p = convert(sender.draggingLocation, from: nil)
-        let contents = session.contents
-        let target = hit(runtime.root, p, { LoomDropTargets.accepts($0, kinds: contents.kinds) && $0.style.onDrop != nil })?.0
-        if let e = target, let action = e.style.onDrop {
-            runtime.perform(action: action, on: e, arguments: contents.dropArguments)
-        }
+        let taken = session.drop(on: hit(runtime.root, p, session.lands)?.0, in: runtime)
         endDropSession()
-        return target != nil
+        return taken
     }
 }
 
@@ -937,7 +909,7 @@ public final class LoomDocumentModalView: LoomPresentationSlot {
         }
     }
 
-    func reattachContainer(_ view: NSView) {
+    func reattachContainer(_ view: LoomHost) {
         guard view === containerHost else { return }
         loomView.addSubview(containerHost)
         containerHost.frame = containerFrame
@@ -1023,5 +995,89 @@ private extension LoomDocumentModalImageStore where Image == CGImage {
         base = context.theme.images
         context.theme.images = { [weak self] in self?.image(named: $0) }
         return context
+    }
+}
+
+public protocol InteractionContentViewProtocol: AnyObject {
+    func contentInteractionView(for stableId: AnyHashable, animateIn: Bool) -> NSView?
+    func contentInteractionAnchor(for stableId: AnyHashable, animateIn: Bool) -> InteractionContentAnchor?
+    func interactionControllerDidFinishAnimation(interactive: Bool, for stableId: AnyHashable)
+    func addAccesoryOnCopiedView(for stableId: AnyHashable, view: NSView)
+}
+
+public extension InteractionContentViewProtocol {
+    func contentInteractionView(for stableId: AnyHashable, animateIn: Bool) -> NSView? { nil }
+    func addAccesoryOnCopiedView(for stableId: AnyHashable, view: NSView) {}
+
+    func contentInteractionAnchor(for stableId: AnyHashable, animateIn: Bool) -> InteractionContentAnchor? {
+        contentInteractionView(for: stableId, animateIn: animateIn).map(InteractionContentAnchor.init(view:))
+    }
+}
+
+public struct InteractionContentAnchor {
+    public struct Region {
+        public let view: NSView
+        public let rect: NSRect
+
+        public init(view: NSView, rect: NSRect) {
+            self.view = view
+            self.rect = rect
+        }
+
+        public init(host: LoomHost, rect: CGRect) { self.init(view: host as! NSView, rect: rect) }
+    }
+
+    public struct Resolved {
+        public let screenFrame: NSRect
+        fileprivate let view: NSView
+        fileprivate let region: NSRect?
+
+        public func frame(in target: NSView) -> NSRect? {
+            InteractionContentAnchor.frame(in: target.window) { window in
+                target.convert(window.convertFromScreen(screenFrame), from: nil)
+            }
+        }
+
+        public func snapshotView() -> NSView? {
+            guard let region else { return view.copy() as? NSView }
+            let snapshot = NSView(frame: NSRect(origin: .zero, size: region.size))
+            snapshot.wantsLayer = true
+            snapshot.layer?.contents = LoomModalMorph.controlImage(view, rect: region)
+            return snapshot
+        }
+
+        public func transitionImage() -> LoomImage? {
+            if let region {
+                return LoomModalMorph.controlImage(view, rect: region).map { LoomImage($0, size: region.size) }
+            }
+            guard let snapshot = snapshotView() else { return nil }
+            return LoomModalMorph.picture(snapshot.layer?.contents).map { LoomImage($0, size: snapshot.frame.size) }
+        }
+    }
+
+    private let source: () -> (view: NSView, region: NSRect?)?
+
+    public init(view: NSView) {
+        source = { [weak view] in view.map { ($0, nil) } }
+    }
+
+    public init(host: LoomHost) { self.init(view: host as! NSView) }
+
+    public func child(_ index: Int) -> InteractionContentAnchor? {
+        source().flatMap { Self.child(index, in: $0.view.subviews) }.map(Self.init(view:))
+    }
+
+    public init(region: @escaping () -> Region?) {
+        source = { region().map { ($0.view, $0.rect) } }
+    }
+
+    public var isAttached: Bool { source()?.view.window != nil }
+
+    public func resolve() -> Resolved? {
+        guard let source = source(),
+              let screenFrame = Self.resolve(in: source.view.window, rect: source.region ?? source.view.bounds, convert: { window, rect in
+                  window.convertToScreen(source.view.convert(rect, to: nil))
+              }) else { return nil }
+        return Resolved(screenFrame: screenFrame, view: source.view, region: source.region)
     }
 }

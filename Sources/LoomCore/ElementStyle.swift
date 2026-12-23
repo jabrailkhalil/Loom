@@ -165,7 +165,7 @@ public struct ElementStyle {
         if element.kind.isScroll { return CGPoint(x: 0.5, y: 0.5) }
         switch anchor {
         case let .record(r):
-            return CGPoint(x: CGFloat(r["x"]?.asDouble ?? 0.5), y: CGFloat(r["y"]?.asDouble ?? 0.5))
+            return CGPoint(x: r["x"]?.asCoordinate ?? 0.5, y: r["y"]?.asCoordinate ?? 0.5)
         case let .string(s):
             let leading: CGFloat = element.rightToLeft ? 1 : 0
             let trailing = 1 - leading
@@ -207,6 +207,7 @@ public struct ElementStyle {
     public var belowNatives: Bool { element.storedStyle.belowNatives }
     public var scrollIndicators: Bool { element.storedStyle.scrollIndicators }
     public var bendsBottom: Bool { element.storedStyle.bendsBottom }
+    public var rowPin: Value { element.storedStyle.rowPin }
     public var yieldsToControls: Bool { element.storedStyle.yieldsToControls }
     public var declinesFocus: Bool { element.storedStyle.declinesFocus }
     public var dragThreshold: CGFloat? { element.storedStyle.dragThreshold }
