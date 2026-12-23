@@ -1,0 +1,11 @@
+--- a/Devkit/desktop/Tests/ime/check.py
++++ b/Devkit/desktop/Tests/ime/check.py
+@@ -134,7 +134,7 @@
+         blurred = [match[2] for match in last if match[1] == "1"][-1] == '"かな"' and last[-1].group(2, 4) == ("secure", "2")
+         failed |= not blurred
+         print("same" if blurred else "DIFFERENT", "blur and secure field")
+-        start = ["--click", "200,133"]
++        start = ["--click", "200,133", "--wait", "0.25"]
+         place = ["--commit", "e\u0301W", "--key", "left"]
+         cold = draw(start + place, 1)[-1]
+         warm = draw(start + ["--commit", "\u00e9W", "--key", "backspace", "--key", "backspace", *place], 1)[-1]

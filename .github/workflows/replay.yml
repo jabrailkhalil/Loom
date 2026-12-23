@@ -1,0 +1,49 @@
+name: Check retyped text on the same focus frame
+on:
+  push:
+    branches: [validation/loom-ime-equivalent-9682cfd2]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    if: github.repository == 'jabrailkhalil/Loom'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jabrailkhalil/Loom
+          path: loom
+          ref: 9682cfd279d65916e4e6f6858a7adb45424d4e1d
+          persist-credentials: false
+      - name: Fetch the exact Linux build from the previous IME run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/jabrailkhalil/Loom/actions/artifacts/17660758701/zip > linux.zip
+          echo "5ea7a2753852bab3bdfd07d617c6c45c87df4dd0174aab386ee02da5d0996322  linux.zip" | sha256sum -c -
+      - name: Check all three phases and equivalent Unicode spellings three times
+        working-directory: loom
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "9682cfd279d65916e4e6f6858a7adb45424d4e1d"
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config
+          git apply --whitespace=error ../inputs.diff
+          git diff --check
+          test "$(git diff --name-only)" = "Devkit/desktop/Tests/ime/check.py"
+          git diff | bash scripts/unsafe-diff.sh -
+          cd Devkit/desktop
+          unzip -q ../../../linux.zip -d dist
+          tar xzf dist/LoomDesktop.tar.gz -C dist
+          for pass in 1 2 3; do
+            python3 Tests/ime/check.py replay dist/LoomDesktop 2>&1 | tee "$RUNNER_TEMP/menu.log"
+            grep -F 'same caret after retyping equivalent text' "$RUNNER_TEMP/menu.log"
+            test "$(grep -c '^painted ' "$RUNNER_TEMP/menu.log")" = 28
+          done
+          grep -F 'same menu copy and paste "hellohello world world" 16 16' "$RUNNER_TEMP/menu.log"
+          grep -F 'same menu click outside "hello! world" 6 6' "$RUNNER_TEMP/menu.log"
