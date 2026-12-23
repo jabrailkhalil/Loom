@@ -11,20 +11,20 @@ jobs:
     timeout-minutes: 110
     env:
       LOOM_BENCH: '1'
-      CANDIDATE: 5f3c47220843d967607f7eabf251cec6b58a9fcc
+      CANDIDATE: bf08d06b44379b9e04517251732cdde853a62367
       BASE: 8c2a6c998ea0bcdbfd439a189016996a6ad5861a
       SCENES: chatlist-reorder,chat-fling-live,media-grid-zoom
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           ref: ${{ env.CANDIDATE }}
           persist-credentials: false
       - name: Record CPU, Metal device and build configuration
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE"
-          test "$(git rev-parse HEAD~1)" = "$BASE"
+          test "$(git rev-parse HEAD~2)" = "$BASE"
           git diff --check "$BASE" HEAD
           git diff "$BASE" HEAD | bash scripts/unsafe-diff.sh -
           git diff --exit-code "$BASE" HEAD -- Benchmarks tools/arena Sources/LoomBenchSupport
