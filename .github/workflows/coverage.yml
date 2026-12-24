@@ -1,0 +1,94 @@
+name: Compare bounded overlap checks on the desktop host
+on:
+  push:
+    branches: ['verify/layer-coverage-8cb0255c2d54']
+permissions:
+  contents: read
+env:
+  BASE: 78c0b29b1ad8eab8d24b280a37d86f015b5baa31
+  SOURCE: Devkit/gpui/src/desktop/stage/layer.rs
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+          path: base
+      - name: Prepare desktop builds
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          git -C base worktree add --detach "$GITHUB_WORKSPACE/candidate" "$BASE"
+          bash base/scripts/unsafe-diff.sh - < candidate.patch
+          git -C candidate apply --whitespace=error-all ../candidate.patch
+          test "$(git -C candidate diff --name-only)" = "$SOURCE"
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xvfb xauth zlib1g-dev
+          curl -fsSL --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Package clean Loom and the single-file candidate
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export LOOM_HOST_CAPTURE=1
+          bash base/Devkit/desktop/package.sh
+          touch "candidate/$SOURCE"
+          bash candidate/Devkit/desktop/package.sh
+          if cmp -s {base,candidate}/Devkit/desktop/dist/LoomDesktop/libloom_gpui.so; then
+            echo 'candidate library was not rebuilt'
+            exit 1
+          fi
+          df -h .
+      - name: Paired release measurements on X11
+        run: |
+          set -euo pipefail
+          unset WAYLAND_DISPLAY LOOM_DESKTOP
+          mkdir -p reports
+          xvfb-run -a -s '-screen 0 1920x1440x24' python3 candidate/tools/arena/arena duel --backend desktop --base "$PWD/base" --head "$PWD/candidate" --runs 3 --keep reports/linux --json reports/linux.json profile-parallax media-viewer-morph
+          for side in base head; do
+            jq -e '.benches | length == 2 and all(.[]; .failed == {} and (.tracks.time.batches | length) >= 2)' "reports/linux/$side.json"
+            jq '.benches | map_values(.tracks | map_values({median,p95,noise}))' "reports/linux/$side.json"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-reports
+          path: reports/
+          retention-days: 7
+
+      - name: Run existing and extended layer tests in release builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          for scope in base candidate; do
+            touch "$scope/$SOURCE"
+            xvfb-run -a cargo test --manifest-path "$scope/Devkit/gpui/Cargo.toml" --release --locked --lib --features capture desktop::stage::layer::tests:: -- --test-threads=1 2>&1 | tee "$scope.log"
+            grep -E 'test result: ok. [1-9][0-9]* passed; 0 failed' "$scope.log"
+          done
+          grep -F 'missing_text_does_not_count_towards_the_overlap_limit ... ok' candidate.log
+      - name: Negative control for the overlap limit in an isolated worktree
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          git -C base worktree add --detach "$GITHUB_WORKSPACE/control" "$BASE"
+          git -C control apply --whitespace=error-all ../candidate.patch
+          sed -i 's/count == inks.len() ||/count == inks.len() - 1 ||/' "control/$SOURCE"
+          if xvfb-run -a cargo test --manifest-path control/Devkit/gpui/Cargo.toml --release --locked --lib --features capture missing_text_does_not_count_towards_the_overlap_limit -- --test-threads=1 2>&1 | tee control.log; then
+            echo "The early-overlap mutant escaped the regression test"
+            exit 1
+          fi
+          grep -F 'missing_text_does_not_count_towards_the_overlap_limit ... FAILED' control.log
+          grep -F 'assertion' control.log

@@ -1,0 +1,64 @@
+--- a/Devkit/gpui/src/desktop/stage/layer.rs
++++ b/Devkit/gpui/src/desktop/stage/layer.rs
+@@ -56,11 +56,16 @@
+ }
+ 
+ fn covered(items: &[Item]) -> Option<(Bounds<Pixels>, bool)> {
+-    let (mut overlaps, mut whole, mut inks) = (false, None::<Bounds<Pixels>>, Vec::new());
++    let (mut overlaps, mut whole) = (false, None::<Bounds<Pixels>>);
++    let mut inks = [rect(0., 0., 0., 0.); MAX_COMPARED];
++    let mut count = 0;
+     let mut meets = |ink: Bounds<Pixels>| {
+-        let met = inks.len() == MAX_COMPARED || inks.iter().any(|other: &Bounds<Pixels>| other.intersects(&ink));
+-        inks.push(ink);
+-        met
++        if count == inks.len() || inks[..count].iter().any(|other| other.intersects(&ink)) {
++            return true;
++        }
++        inks[count] = ink;
++        count += 1;
++        false
+     };
+     for item in items {
+         if let Shape::Group(_, bounds) = &item.shape {
+@@ -68,10 +73,12 @@
+             whole = Some(whole.map_or(*bounds, |whole| whole.union(bounds)));
+             continue;
+         }
+-        if matches!(item.shape, Shape::Text(..)) && reach(item).is_none() {
+-            continue;
+-        }
+-        let Reach { drawn, ink } = reach(item)?;
++        let Some(Reach { drawn, ink }) = reach(item) else {
++            if matches!(item.shape, Shape::Text(..)) {
++                continue;
++            }
++            return None;
++        };
+         if drawn.is_empty() {
+             continue;
+         }
+@@ -657,6 +664,23 @@
+     }
+ 
+     #[test]
++    fn missing_text_does_not_count_towards_the_overlap_limit() {
++        let _guard = exclusive();
++        reset();
++        start();
++        super::super::loom_text_paint(u32::MAX, 0, 0., 0., 1., 1., false, 0);
++        let coverage = || STAGE.with_borrow(|s| covered(&s.frame.items));
++        assert!(coverage().is_none());
++        for i in 0..MAX_COMPARED {
++            loom_quad(2. * i as f32, 0., 1., 1., 0., 0., 0., 0., 0xff0000ff, 0., 0);
++        }
++        assert_eq!(coverage(), Some((rect(0., 0., 2. * MAX_COMPARED as f32 - 1., 1.), false)));
++        square(100., 100.);
++        assert_eq!(coverage(), Some((rect(0., 0., 140., 140.), true)));
++        reset();
++    }
++
++    #[test]
+     fn specks_overlap_like_single_quads() {
+         let _guard = exclusive();
+         let row = |count: usize, step: f32| (0..count).map(|i| LoomSpeck { x: 5. + i as f32 * step, y: 7., w: 1., h: 1., color: 0xffffffff }).collect::<Vec<_>>();
