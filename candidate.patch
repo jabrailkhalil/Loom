@@ -1,0 +1,79 @@
+--- a/Devkit/gpui/src/desktop/group.rs
++++ b/Devkit/gpui/src/desktop/group.rs
+@@ -83,10 +83,23 @@
+ pub fn begin_frame() {
+     KEPT.with_borrow_mut(|kept| {
+         let images = kept.stack.drain(..).chain(kept.drawn.drain(..));
+-        kept.spares.extend(images.map(|image| Spare { image, idle: 0 }));
++        let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
++        let mut budget = 0u64;
++        kept.spares.extend(images.map(|image| {
++            budget = budget.saturating_add(pixels(image.texture.size));
++            Spare { image, idle: 0 }
++        }));
+         kept.spares.retain_mut(|spare| {
+             spare.idle = spare.idle.saturating_add(1);
+-            spare.idle < IDLE_FRAMES
++            if spare.idle >= IDLE_FRAMES {
++                return false;
++            }
++            if spare.idle <= 2 {
++                return true;
++            }
++            let Some(left) = budget.checked_sub(pixels(spare.image.texture.size)) else { return false };
++            budget = left;
++            true
+         });
+     });
+ }
+@@ -141,3 +154,50 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::rc::Weak;
++
++    fn draw_group(size: [u32; 2]) -> Weak<EffectImage> {
++        KEPT.with_borrow_mut(|kept| {
++            let image = kept.take(size);
++            let owner = Rc::downgrade(&image);
++            kept.drawn.push(image);
++            owner
++        })
++    }
++
++    #[test]
++    fn shrinking_frames_release_oversized_groups_but_reuse_alternating_sizes() {
++        reset();
++        let large = draw_group([2048, 1024]);
++        begin_frame();
++        let small = draw_group([128, 64]);
++        begin_frame();
++        assert!(large.ptr_eq(&draw_group([2048, 1024])));
++        begin_frame();
++        assert!(small.ptr_eq(&draw_group([128, 64])));
++        begin_frame();
++        assert!(large.upgrade().is_some());
++        assert!(small.ptr_eq(&draw_group([128, 64])));
++        begin_frame();
++        assert!(large.upgrade().is_none());
++        assert!(small.ptr_eq(&draw_group([128, 64])));
++        reset();
++    }
++
++    #[test]
++    fn old_group_images_share_one_frame_of_pixels() {
++        reset();
++        let images = [(); 3].map(|_| draw_group([64, 128]));
++        for _ in 0..2 {
++            begin_frame();
++            draw_group([128, 64]);
++        }
++        begin_frame();
++        assert_eq!(images.iter().filter(|image| image.upgrade().is_some()).count(), 1);
++        reset();
++    }
++}

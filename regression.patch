@@ -1,0 +1,53 @@
+--- a/Devkit/gpui/src/desktop/group.rs
++++ b/Devkit/gpui/src/desktop/group.rs
+@@ -141,3 +141,50 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::rc::Weak;
++
++    fn draw_group(size: [u32; 2]) -> Weak<EffectImage> {
++        KEPT.with_borrow_mut(|kept| {
++            let image = kept.take(size);
++            let owner = Rc::downgrade(&image);
++            kept.drawn.push(image);
++            owner
++        })
++    }
++
++    #[test]
++    fn shrinking_frames_release_oversized_groups_but_reuse_alternating_sizes() {
++        reset();
++        let large = draw_group([2048, 1024]);
++        begin_frame();
++        let small = draw_group([128, 64]);
++        begin_frame();
++        assert!(large.ptr_eq(&draw_group([2048, 1024])));
++        begin_frame();
++        assert!(small.ptr_eq(&draw_group([128, 64])));
++        begin_frame();
++        assert!(large.upgrade().is_some());
++        assert!(small.ptr_eq(&draw_group([128, 64])));
++        begin_frame();
++        assert!(large.upgrade().is_none());
++        assert!(small.ptr_eq(&draw_group([128, 64])));
++        reset();
++    }
++
++    #[test]
++    fn old_group_images_share_one_frame_of_pixels() {
++        reset();
++        let images = [(); 3].map(|_| draw_group([64, 128]));
++        for _ in 0..2 {
++            begin_frame();
++            draw_group([128, 64]);
++        }
++        begin_frame();
++        assert_eq!(images.iter().filter(|image| image.upgrade().is_some()).count(), 1);
++        reset();
++    }
++}

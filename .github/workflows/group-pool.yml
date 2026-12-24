@@ -1,0 +1,103 @@
+name: Check desktop group texture retention during frame size changes
+on:
+  push:
+    branches: ['verify/gpui-group-pool-937940f9dbeb']
+permissions:
+  contents: read
+env:
+  BASE: 07b54e4b25df11ea4d6df571b9b6e146a73e6274
+  SOURCE: Devkit/gpui/src/desktop/group.rs
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 215
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+          path: base
+      - name: Prepare desktop builds
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          git -C base worktree add --detach "$GITHUB_WORKSPACE/candidate" "$BASE"
+          bash base/scripts/unsafe-diff.sh - < candidate.patch
+          git -C candidate apply --whitespace=error-all ../candidate.patch
+          test "$(git -C candidate diff --name-only)" = "$SOURCE"
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xvfb xauth zlib1g-dev
+          curl -fsSL --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Reproduce excess retention and verify exact reuse in Release
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          cd candidate
+          test "$(git diff --name-only)" = "$SOURCE"
+          git diff --check
+          git apply --reverse ../fix.patch
+          git apply --reverse --check ../regression.patch
+          check_groups() {
+            touch "$SOURCE"
+            xvfb-run -a cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture desktop::group::tests:: -- --test-threads=1
+          }
+          if check_groups 2>&1 | tee ../red.log; then exit 1; fi
+          grep -F 'shrinking_frames_release_oversized_groups_but_reuse_alternating_sizes ... FAILED' ../red.log
+          grep -F 'old_group_images_share_one_frame_of_pixels ... FAILED' ../red.log
+          grep -F 'large.upgrade().is_none()' ../red.log
+          grep -E 'left: 3' ../red.log
+          git apply ../fix.patch
+          check_groups 2>&1 | tee ../green.log
+          grep -F 'shrinking_frames_release_oversized_groups_but_reuse_alternating_sizes ... ok' ../green.log
+          grep -F 'old_group_images_share_one_frame_of_pixels ... ok' ../green.log
+          grep -E 'test result: ok. [1-9][0-9]* passed; 0 failed' ../green.log
+          sed -i 's/spare.idle <= 2/spare.idle <= 1/' "$SOURCE"
+          if check_groups 2>&1 | tee ../mutant.log; then exit 1; fi
+          grep -F 'shrinking_frames_release_oversized_groups_but_reuse_alternating_sizes ... FAILED' ../mutant.log
+          grep -F 'large.ptr_eq' ../mutant.log
+          git restore --worktree -- "$SOURCE"
+          git apply --whitespace=error-all ../fix.patch
+          git apply --reverse --check ../fix.patch
+          git diff --check
+          xvfb-run -a cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture desktop::stage::layer::tests:: -- --test-threads=1 2>&1 | tee ../layer.log
+          grep -E 'test result: ok. [1-9][0-9]* passed; 0 failed' ../layer.log
+          df -h .
+      - name: Package clean Loom and the single-file candidate
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export LOOM_HOST_CAPTURE=1
+          bash base/Devkit/desktop/package.sh
+          touch "candidate/$SOURCE"
+          bash candidate/Devkit/desktop/package.sh
+          if cmp -s {base,candidate}/Devkit/desktop/dist/LoomDesktop/libloom_gpui.so; then
+            echo 'candidate library was not rebuilt'
+            exit 1
+          fi
+          df -h .
+      - name: Paired release measurements on X11
+        run: |
+          set -euo pipefail
+          unset WAYLAND_DISPLAY LOOM_DESKTOP
+          mkdir -p reports
+          xvfb-run -a -s '-screen 0 1920x1440x24' python3 candidate/tools/arena/arena duel --backend desktop --base "$PWD/base" --head "$PWD/candidate" --runs 3 --keep reports/linux --json reports/linux.json profile-parallax media-viewer-morph
+          for side in base head; do
+            jq -e '.benches | length == 2 and all(.[]; .failed == {} and (.tracks.time.batches | length) >= 2)' "reports/linux/$side.json"
+            jq '.benches | map_values(.tracks | map_values({median,p95,noise}))' "reports/linux/$side.json"
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: desktop-reports
+          path: reports/
+          retention-days: 7
+

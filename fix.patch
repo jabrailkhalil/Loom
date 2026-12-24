@@ -1,0 +1,28 @@
+--- a/Devkit/gpui/src/desktop/group.rs
++++ b/Devkit/gpui/src/desktop/group.rs
+@@ -83,10 +83,23 @@
+ pub fn begin_frame() {
+     KEPT.with_borrow_mut(|kept| {
+         let images = kept.stack.drain(..).chain(kept.drawn.drain(..));
+-        kept.spares.extend(images.map(|image| Spare { image, idle: 0 }));
++        let pixels = |[w, h]: [u32; 2]| u64::from(w) * u64::from(h);
++        let mut budget = 0u64;
++        kept.spares.extend(images.map(|image| {
++            budget = budget.saturating_add(pixels(image.texture.size));
++            Spare { image, idle: 0 }
++        }));
+         kept.spares.retain_mut(|spare| {
+             spare.idle = spare.idle.saturating_add(1);
+-            spare.idle < IDLE_FRAMES
++            if spare.idle >= IDLE_FRAMES {
++                return false;
++            }
++            if spare.idle <= 2 {
++                return true;
++            }
++            let Some(left) = budget.checked_sub(pixels(spare.image.texture.size)) else { return false };
++            budget = left;
++            true
+         });
+     });
+ }
