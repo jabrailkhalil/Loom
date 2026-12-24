@@ -1,0 +1,52 @@
+name: Verify WGPU temporary texture lifetimes
+on:
+  push:
+    branches: [verify/wgpu-slots-control-fe3badf8d4]
+permissions:
+  contents: read
+jobs:
+  effects:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      WGPU_BACKEND: vulkan
+      TARGET: crates/gpui_renderer_wgpu/src/wgpu_renderer/effect.rs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/gpui
+          ref: fe3badf8d4b9230da7c8ca0464a06d823cd029cd
+          path: base
+          persist-credentials: false
+      - uses: ./base/.github/actions/linux-deps
+      - name: Verify the base and the unmodified effect tests
+        working-directory: base
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = fe3badf8d4b9230da7c8ca0464a06d823cd029cd
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" >> "$GITHUB_ENV"
+          rustc --version
+          cargo test --locked -p gpui_renderer_wgpu --lib --features test-support wgpu_renderer::effect::tests:: -- --test-threads=1 | tee ../base.log
+          grep -F 'effect_chain_reuses_only_finished_targets ... ok' ../base.log
+      - name: Reproduce excess allocations with real headless rendering
+        working-directory: base
+        run: |
+          set -euo pipefail
+          git apply --whitespace=error-all ../test.patch
+          test "$(git diff --name-only)" = "$TARGET"
+          status=0
+          cargo test --locked -p gpui_renderer_wgpu --lib --features test-support effect_chain_reuses_targets_in_draw_order -- --nocapture > ../negative.log 2>&1 || status=$?
+          cat ../negative.log
+          test "$status" -eq 101
+          grep -F 'slots: [5, 4, 3, 2, 1, 0]' ../negative.log
+          grep -F 'left: 6' ../negative.log
+          grep -F 'right: 2' ../negative.log
+          grep -F '0 passed; 1 failed' ../negative.log
