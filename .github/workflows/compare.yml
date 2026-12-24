@@ -1,0 +1,115 @@
+name: Compare cropped and full avatar enlargement
+on:
+  push:
+    branches: ['verify/enlarge-4baac2ac9737']
+permissions:
+  contents: read
+env:
+  BASE: 4baac2ac9737a05628e57d64326c2ea139700d1b
+  SOURCE: Devkit/gpui/src/desktop/blur.rs
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Loom
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+          path: base
+      - name: Verify unchanged tests and compare every output byte
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          cp "base/$SOURCE" original.rs
+          (cd base && bash scripts/unsafe-diff.sh - < ../candidate.patch)
+          git -C base apply --check --whitespace=error-all ../candidate.patch
+          git -C base apply ../candidate.patch
+          cp "base/$SOURCE" updated.rs
+          for variant in original updated; do
+            rustc --edition 2024 -O --test "$variant.rs" -o tests.exe
+            ./tests.exe
+          done
+          rustc --edition 2024 -O -A dead_code compare.rs -o compare.exe
+          ./compare.exe
+      - name: Compare release scratch usage in separate processes
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for variant in original updated; do
+            cp "$variant.rs" side.rs
+            rustc --edition 2024 -O -A dead_code bench.rs -o "bench-$variant"
+          done
+          python3 perf.py
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: isolated-bench
+          path: micro.json
+  desktop:
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: TelegramMessenger/Loom
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+          path: base
+      - name: Prepare desktop builds
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          git -C base worktree add --detach "$GITHUB_WORKSPACE/candidate" "$BASE"
+          git -C candidate apply --whitespace=error-all ../candidate.patch
+          test "$(git -C candidate diff --name-only)" = "$SOURCE"
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xvfb xauth zlib1g-dev
+          curl -fsSL --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@v3
+        with:
+          swift-version: '6.2.3'
+      - name: Package clean Loom and the single-file candidate
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export LOOM_HOST_CAPTURE=1
+          bash base/Devkit/desktop/package.sh
+          touch "candidate/$SOURCE"
+          bash candidate/Devkit/desktop/package.sh
+          if cmp -s {base,candidate}/Devkit/desktop/dist/LoomDesktop/libloom_gpui.so; then
+            echo 'candidate library was not rebuilt'
+            exit 1
+          fi
+          df -h .
+      - name: Paired release measurements on X11
+        run: |
+          set -euo pipefail
+          unset WAYLAND_DISPLAY LOOM_DESKTOP
+          mkdir -p reports
+          xvfb-run -a -s '-screen 0 1920x1440x24' python3 candidate/tools/arena/arena duel --backend desktop --base "$PWD/base" --head "$PWD/candidate" --runs 3 --keep reports/linux --json reports/linux.json profile-parallax media-viewer-morph
+          for side in base head; do
+            jq -e '.benches | length == 2 and all(.[]; .failed == {} and (.tracks.time.batches | length) >= 2)' "reports/linux/$side.json"
+            jq '.benches | map_values(.tracks | map_values({median,p95,noise}))' "reports/linux/$side.json"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-reports
+          path: reports/
+          retention-days: 7
