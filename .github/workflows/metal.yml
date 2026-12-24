@@ -1,0 +1,83 @@
+name: Check Metal availability and mirror retention on Intel
+on:
+  push:
+    branches: [verify/mirror-phase-428811546dbc]
+permissions:
+  contents: read
+jobs:
+  metal:
+    runs-on: macos-15-intel
+    timeout-minutes: 150
+    steps:
+      - name: Select a stable Swift 6.2 or newer toolchain for Data spans
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app
+          export DEVELOPER_DIR="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          versions = {tuple(map(int,m[1].split('.'))): p for p in Path('/Applications').glob('Xcode_*.app') if (m:=re.fullmatch(r'Xcode_(\d+(?:\.\d+)*)\.app',p.name))}
+          assert max(versions) >= (26,), versions
+          print(versions[max(versions)]/'Contents/Developer')
+          PY
+          )"
+          test -d "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+      - name: Require a usable Metal device
+        run: |
+          sw_vers
+          swift --version
+          swift -e 'import Metal; guard let gpu = MTLCreateSystemDefaultDevice(), let _ = gpu.makeCommandQueue() else { fatalError("No Metal command queue on this runner") }; print(gpu.name)'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 428811546dbc9193a0a2c61ff0c9483770b621d3
+          path: base
+          persist-credentials: false
+      - name: Prepare identical checkouts except for mirror storage
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = 428811546dbc9193a0a2c61ff0c9483770b621d3
+          git -C base worktree add --detach "$GITHUB_WORKSPACE/candidate" 428811546dbc9193a0a2c61ff0c9483770b621d3
+          git -C candidate apply --whitespace=error-all ../fix.patch
+          git -C candidate diff --check
+          test "$(git -C candidate diff --name-only)" = Sources/LoomUI/Portable/GPUIMirrorLog.swift
+      - name: Build the common GPUI bundle
+        run: bash base/Devkit/gpui/build.sh release
+      - name: Compile the clean release benchmark
+        env:
+          LOOM_BENCH: '1'
+        run: swift build -c release --package-path "$PWD/base" --scratch-path "$PWD/base/.build/bench" --product LoomLayoutBench
+      - name: Compile the candidate release benchmark
+        env:
+          LOOM_BENCH: '1'
+        run: swift build -c release --package-path "$PWD/candidate" --scratch-path "$PWD/candidate/.build/bench" --product LoomLayoutBench
+      - name: Run the unmodified GPUI duel on the same runner
+        run: |
+          set -euo pipefail
+          export LOOM_GPUI_BUNDLE="$PWD/base/Devkit/gpui/target/LoomGPUI.bundle"
+          mkdir -p reports
+          (
+            while sleep 300; do
+              date -u
+              ps -axo pid=,ppid=,etime=,time=,%cpu=,rss=,state=,comm= | awk '/LoomLayoutBench$/ { print "Bench PID, parent, elapsed, CPU time, CPU %, RSS, state:", $1,$2,$3,$4,$5,$6,$7 }'
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          python3 -u candidate/tools/arena/arena duel --backend gpui --base "$PWD/base" --head "$PWD/candidate" --runs 3 --keep reports/metal --json reports/metal.json everything-window
+          for side in base head; do
+            jq -e '.benches["everything-window"] | .failed == {} and (.tracks.memory.batches | length) >= 2' "reports/metal/$side.json"
+            jq '.benches["everything-window"].tracks | map_values({median,p95,noise})' "reports/metal/$side.json"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('reports/**/*.json') != ''
+        with:
+          name: mirror-measurements
+          path: reports/
+          retention-days: 7
