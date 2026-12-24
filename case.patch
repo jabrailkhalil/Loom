@@ -1,0 +1,23 @@
+--- a/Tests/Loom3DPhysicsTests/PhysicsTests.swift
++++ b/Tests/Loom3DPhysicsTests/PhysicsTests.swift
+@@ -89,6 +89,20 @@
+         run(w, 180)
+         XCTAssertEqual(w.position(b).y, 0.5, accuracy: 0.02)
+         XCTAssertFalse(w.isAwake(b))
++    }
++
++    func testIdentityTransformsKeepBoxFacesAtTheirExactBounds() {
++        let w = world()
++        let body = w.createBody(.init(position: .zero))
++        let half = V3(1, 0.5, 2)
++        let shape = w.addShape(body, .box(halfExtents: half))
++        let bounds = w.shapeAABB(shape, w.transform(body))
++        XCTAssertEqual(bounds.lower, -half)
++        XCTAssertEqual(bounds.upper, half)
++
++        w.setTransform(body, position: .zero, rotation: Quat(ix: 0, iy: 0, iz: 0, r: 2))
++        XCTAssertEqual(w.rotation(body).vector, p3Identity.vector)
++        XCTAssertEqual(w.shapeAABB(shape, w.transform(body)), bounds)
+     }
+ 
+     func testFixedRotationBodyIgnoresAngularVelocity() {
