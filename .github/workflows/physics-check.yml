@@ -1,0 +1,74 @@
+name: Check the heightfield fixture on Swift 6.3.3
+on:
+  push:
+    branches: [verify/physics-check-aa3b4a1ecf2c]
+permissions:
+  contents: read
+jobs:
+  heightfield:
+    runs-on: macos-15-intel
+    timeout-minutes: 110
+    steps:
+      - name: Select a stable Swift 6.2 or newer toolchain for Data spans
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app
+          export DEVELOPER_DIR="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          versions = {tuple(map(int,m[1].split('.'))): p for p in Path('/Applications').glob('Xcode_*.app') if (m:=re.fullmatch(r'Xcode_(\d+(?:\.\d+)*)\.app',p.name))}
+          assert max(versions) >= (26,), versions
+          print(versions[max(versions)]/'Contents/Developer')
+          PY
+          )"
+          test -d "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.3.3'
+      - name: Confirm the same native compiler for both trees
+        run: |
+          set -euo pipefail
+          swift --version | tee swift-version.txt
+          grep -Fi 'Swift version 6.3.3' swift-version.txt
+          test "$(uname -m)" = x86_64
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: e2eecc645be2b464f8a11a76aaa0920f82be1bd7
+          path: base
+          persist-credentials: false
+      - name: Reproduce the type-check failure on unmodified main
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = e2eecc645be2b464f8a11a76aaa0920f82be1bd7
+          test -z "$(git -C base status --porcelain)"
+          if swift build --package-path base -j 3 --target Loom3DPhysicsTests 2>&1 | tee original.log; then
+            echo "Baseline compiled, inconclusive"
+            exit 1
+          fi
+          grep -F 'PhysicsTests.swift:141:23: error: the compiler is unable to type-check this expression in reasonable time' original.log
+      - name: Rebuild the same target with only the split fixture
+        run: |
+          set -euo pipefail
+          git -C base apply --whitespace=error-all ../fix.patch
+          git -C base diff --check
+          git -C base diff | bash base/scripts/unsafe-diff.sh -
+          test "$(git -C base diff --name-only)" = Tests/Loom3DPhysicsTests/PhysicsTests.swift
+          swift build --package-path base -j 3 --target Loom3DPhysicsTests
+      - name: Run the signed scale and tile boundary regression
+        run: |
+          set -euo pipefail
+          swift test --package-path base -j 3 --filter testPreparedHeightRangesMatchRefitsAtSignedScaleAndTileEdges 2>&1 | tee regression.log
+          grep -E 'Test Case .*testPreparedHeightRangesMatchRefitsAtSignedScaleAndTileEdges.* passed' regression.log
+          grep -F 'Executed 1 test, with 0 failures' regression.log
+      - name: Check the entire physics test target
+        run: |
+          set -euo pipefail
+          swift test --package-path base -j 3 --skip-build --filter Loom3DPhysicsTests 2>&1 | tee tests.log
+          grep -E 'Executed [1-9][0-9]+ tests, with 0 failures' tests.log
