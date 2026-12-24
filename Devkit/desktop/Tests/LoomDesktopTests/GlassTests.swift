@@ -728,8 +728,9 @@ final class GlassTests: XCTestCase {
     private func segments() throws -> (Screen, () -> [String], [CGFloat]) {
         let screen = try screen("""
         state tab = 0
+        state titles = ["One", "Two", "Three"]
         VStack {
-            Segments(titles: ["One", "Two", "Three"], binding: $tab, glassSize: "xl").onTap { emit("tap", tab) }
+            Segments(titles: titles, binding: $tab, glassSize: "xl").onTap { emit("tap", tab) }
             Rect().frame(width: 10, height: 10).onTap { tab = 2 }
         }.frame(width: 400, height: 50)
         """, size: CGSize(width: 400, height: 50))
@@ -752,6 +753,24 @@ final class GlassTests: XCTestCase {
             screen.move(CGPoint(x: x, y: 18), held: false)
             XCTAssertEqual(screen.awaitsFrame, asks, "\(x)")
         }
+    }
+
+    func testClearingGlassSegmentsCancelsThePressEvenIfTheTitlesReturn() throws {
+        let (screen, taps, centres) = try segments()
+        let point = CGPoint(x: centres[1], y: 18)
+        let element = try XCTUnwrap(screen.hit(point) { $0.kind == .segments }?.element)
+        let size = CGSize(width: 400, height: 50)
+        screen.down(point, button: 0, clicks: 1, modifiers: 0)
+        screen.change(0) { $0.set("titles", .list([])) }
+        draw(screen, size)
+        XCTAssertTrue(screen.segmentFrames(of: element).isEmpty)
+        screen.change(0) { $0.set("titles", .list([.string("One"), .string("Two"), .string("Three")])) }
+        draw(screen, size)
+        screen.up(point, button: 0, clicks: 1, modifiers: 0)
+        XCTAssertEqual(taps(), [])
+        screen.down(point, button: 0, clicks: 1, modifiers: 0)
+        screen.up(point, button: 0, clicks: 1, modifiers: 0)
+        XCTAssertEqual(taps(), ["1"])
     }
 
     func testGlassSegmentsPickOnReleaseAndFollowADrag() throws {
