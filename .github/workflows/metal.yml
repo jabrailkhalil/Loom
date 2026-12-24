@@ -1,0 +1,51 @@
+name: Check mirror retention in everything-window
+on:
+  push:
+    branches: [verify/mirror-metal-428811546dbc]
+permissions:
+  contents: read
+jobs:
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 85
+    steps:
+      - name: Require a usable Metal device
+        run: |
+          sw_vers
+          swift --version
+          swift -e 'import Metal; guard let gpu = MTLCreateSystemDefaultDevice(), let _ = gpu.makeCommandQueue() else { fatalError("No Metal command queue on this runner") }; print(gpu.name)'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 428811546dbc9193a0a2c61ff0c9483770b621d3
+          path: base
+          persist-credentials: false
+      - name: Prepare identical checkouts except for mirror storage
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = 428811546dbc9193a0a2c61ff0c9483770b621d3
+          git -C base worktree add --detach "$GITHUB_WORKSPACE/candidate" 428811546dbc9193a0a2c61ff0c9483770b621d3
+          git -C candidate apply --whitespace=error-all ../fix.patch
+          git -C candidate diff --check
+          test "$(git -C candidate diff --name-only)" = Sources/LoomUI/Portable/GPUIMirrorLog.swift
+      - name: Build the common GPUI bundle
+        run: bash base/Devkit/gpui/build.sh release
+      - name: Compare release builds with GPUI on the same runner
+        run: |
+          set -euo pipefail
+          export LOOM_GPUI_BUNDLE="$PWD/base/Devkit/gpui/target/LoomGPUI.bundle"
+          mkdir -p reports
+          python3 candidate/tools/arena/arena duel --backend gpui --base "$PWD/base" --head "$PWD/candidate" --runs 3 --keep reports/metal --json reports/metal.json everything-window
+          for side in base head; do
+            jq -e '.benches["everything-window"] | .failed == {} and (.tracks.memory.batches | length) >= 2' "reports/metal/$side.json"
+            jq '.benches["everything-window"].tracks | map_values({median,p95,noise})' "reports/metal/$side.json"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('reports/**/*.json') != ''
+        with:
+          name: mirror-measurements
+          path: reports/
+          retention-days: 7
