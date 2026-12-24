@@ -1,0 +1,81 @@
+name: Verify the shader corpus on a Windows checkout
+on:
+  push:
+    branches: ['verify/shader-checkout-6bfe393a7f07']
+permissions:
+  contents: read
+jobs:
+  shaders:
+    runs-on: windows-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: e2eecc645be2b464f8a11a76aaa0920f82be1bd7
+          persist-credentials: false
+          path: upstream
+      - name: Materialize both trees with the same Windows line endings setting
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream rev-parse HEAD)" = e2eecc645be2b464f8a11a76aaa0920f82be1bd7
+          git -C upstream -c core.autocrlf=true worktree add --detach "$GITHUB_WORKSPACE/base" e2eecc645be2b464f8a11a76aaa0920f82be1bd7
+          git -C upstream worktree add --detach --no-checkout "$GITHUB_WORKSPACE/candidate" e2eecc645be2b464f8a11a76aaa0920f82be1bd7
+          git -C candidate read-tree HEAD
+          git -C candidate apply --cached --whitespace=error-all ../candidate.patch
+          git -C candidate -c core.autocrlf=true checkout-index -a
+          test "$(git -C candidate diff --cached --name-only)" = .gitattributes
+          git -C candidate diff --cached --check
+          git -C candidate -c core.autocrlf=true diff --exit-code
+          python - <<'PY'
+          from pathlib import Path
+          import subprocess
+          inputs = [Path('Sources/LoomUI/Shaders/LoomShaders.metal'), *[p.relative_to('base') for p in Path('base/Tests/Fixtures/shader-language').glob('*.wgsl')]]
+          assert len(inputs) >= 17
+          for p in inputs:
+              expected = subprocess.check_output(['git', '-C', 'base', 'show', 'HEAD:' + p.as_posix()])
+              assert b'\r\n' in (Path('base') / p).read_bytes(), p
+              assert (Path('candidate') / p).read_bytes() == expected, p
+          for d in ['base','candidate']:
+              assert b'\r\n' in Path(d, 'Tests/LoomTests/ShaderLanguageTests.swift').read_bytes()
+          print(len(inputs), 'shader inputs checked against Git objects')
+          PY
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Reproduce the empty built-in corpus on unmodified main
+        shell: bash
+        working-directory: base
+        run: |
+          set -euo pipefail
+          export MSYS2_ARG_CONV_EXCL=/STACK:
+          if swift test -j 3 -Xlinker /STACK:8388608 --filter testBuiltInShadersAreInsideTheSubset 2>&1 | tee ../red.log; then
+            echo "Baseline did not reproduce"
+            exit 1
+          fi
+          grep -F 'ShaderLanguageTests.testBuiltInShadersAreInsideTheSubset : XCTAssertGreaterThanOrEqual failed' ../red.log
+          grep -F '("0") is less than ("16")' ../red.log
+      - name: Compile the real shaders and compare each generated WGSL fixture
+        shell: bash
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          export MSYS2_ARG_CONV_EXCL=/STACK:
+          swift test -j 3 -Xlinker /STACK:8388608 --filter ShaderLanguageTests 2>&1 | tee ../green.log
+          for test in testBuiltInShadersAreInsideTheSubset testDecoderRejectsMalformedProgramsWithoutCrashing testWGSLFixturesAreCurrent; do
+            grep -E "Test Case .*ShaderLanguageTests.$test.* passed" ../green.log
+          done
+          grep -E 'Executed [1-9][0-9]* tests, .*0 failures' ../green.log
+          git -c core.autocrlf=true diff --exit-code
+      - name: Verify the full portable suite on Windows
+        shell: bash
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          MSYS2_ARG_CONV_EXCL=/STACK: swift test -Xlinker /STACK:8388608 --skip-build
+          git -c core.autocrlf=true diff --exit-code

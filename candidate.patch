@@ -1,0 +1,7 @@
+diff --git a/.gitattributes b/.gitattributes
+new file mode 100644
+--- /dev/null
++++ b/.gitattributes
+@@ -0,0 +1,2 @@
++Sources/LoomUI/Shaders/LoomShaders.metal text eol=lf
++Tests/Fixtures/shader-language/*.wgsl text eol=lf
