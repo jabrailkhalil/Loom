@@ -1,0 +1,78 @@
+name: Diagnose missing everything-window metrics on clean Loom
+on:
+  push:
+    branches: [verify/gpui-everything-clean-a8865dd61804]
+permissions:
+  contents: read
+jobs:
+  metal:
+    runs-on: macos-15-intel
+    timeout-minutes: 95
+    steps:
+      - name: Select a stable Swift 6.2 or newer toolchain for Data spans
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app
+          export DEVELOPER_DIR="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          versions = {tuple(map(int,m[1].split('.'))): p for p in Path('/Applications').glob('Xcode_*.app') if (m:=re.fullmatch(r'Xcode_(\d+(?:\.\d+)*)\.app',p.name))}
+          assert max(versions) >= (26,), versions
+          print(versions[max(versions)]/'Contents/Developer')
+          PY
+          )"
+          test -d "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+      - name: Require a usable Metal device
+        run: |
+          sw_vers
+          swift --version
+          swift -e 'import Metal; guard let gpu = MTLCreateSystemDefaultDevice(), let _ = gpu.makeCommandQueue() else { fatalError("No Metal command queue on this runner") }; print(gpu.name)'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 428811546dbc9193a0a2c61ff0c9483770b621d3
+          path: base
+          persist-credentials: false
+      - name: Build the common GPUI bundle
+        run: bash base/Devkit/gpui/build.sh release
+      - name: Compile the clean release benchmark
+        env:
+          LOOM_BENCH: '1'
+        run: swift build -c release --package-path "$PWD/base" --scratch-path "$PWD/base/.build/bench" --product LoomLayoutBench
+      - name: Run the unmodified benchmark with child diagnostics visible
+        shell: bash
+        working-directory: base
+        env:
+          LOOM_BENCH: '1'
+          LOOM_BACKEND: gpui
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 428811546dbc9193a0a2c61ff0c9483770b621d3
+          git diff --exit-code
+          export LOOM_GPUI_BUNDLE="$PWD/Devkit/gpui/target/LoomGPUI.bundle"
+          path="$(swift build -c release --scratch-path "$PWD/.build/bench" --show-bin-path)"
+          output="$RUNNER_TEMP/measure.json"
+          "$path/LoomLayoutBench" --backend gpui --scenario everything-window --runs 3 --json "$output" --snapshots "$RUNNER_TEMP/shots"
+          jq -e '.scenarios | has("everything-window")' "$output"
+      - name: Locate a failure of the original process
+        if: failure()
+        run: |
+          python3 - <<'PY'
+          import json, pathlib
+          for p in (pathlib.Path.home() / "Library/Logs/DiagnosticReports").glob("LoomLayoutBench*.ips"):
+              text = p.read_text(errors="replace").partition("\n")[2]
+              try:
+                  d = json.loads(text)
+              except ValueError:
+                  continue
+              print("Crash", d.get("exception",{}).get("type"), d.get("termination",{}).get("namespace"))
+              for t in d.get("threads",[]):
+                  if t.get("triggered"):
+                      print([f.get("symbol","")[:115] for f in t.get("frames",[])[:15]])
+          PY
