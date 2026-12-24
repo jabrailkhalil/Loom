@@ -1,0 +1,99 @@
+name: Check the empty glass control after the new desktop press transforms
+on:
+  push:
+    branches: [verify/glass-pressed-853441f5d3d8]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    name: LoomDesktop on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 125
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - name: Keep source and patch line endings consistent
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 6875f56571ab9b2988f2e8a102cf64ae6c0683ce
+          path: Loom
+          persist-credentials: false
+      - uses: ./Loom/.github/actions/setup-ffmpeg
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y imagemagick xauth fonts-dejavu-core fonts-liberation libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config x11-apps xdotool xvfb
+          curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'Linux'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - name: Check both patches on upstream
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C Loom rev-parse HEAD)" = 6875f56571ab9b2988f2e8a102cf64ae6c0683ce
+          git -C Loom apply --check ../test.patch ../fix.patch
+          cat test.patch fix.patch | bash Loom/scripts/unsafe-diff.sh -
+      - name: Build the native GPUI host
+        shell: bash
+        working-directory: Loom/Devkit/gpui
+        run: |
+          set -euo pipefail
+          cargo rustc --release --locked --lib --crate-type cdylib --features capture
+          if [[ "$RUNNER_OS" = Windows ]]; then
+            cp target/release/loom_gpui.dll.lib target/release/loom_gpui.lib
+            cygpath -w "$PWD/target/release" >> "$GITHUB_PATH"
+          fi
+      - name: Check the entire desktop suite on clean main
+        id: baseline
+        shell: bash
+        working-directory: Loom/Devkit/desktop
+        run: |
+          set -euo pipefail
+          host=()
+          if [[ "$RUNNER_OS" = Linux ]]; then host=(xvfb-run -a); fi
+          "${host[@]}" swift test -j 3 2>&1 | tee "$GITHUB_WORKSPACE/clean.log"
+          grep -E "Test Case .*GlassTests.* passed" "$GITHUB_WORKSPACE/clean.log" >/dev/null
+      - name: Reproduce the stale press with the regression test alone
+        id: red
+        if: ${{ !cancelled() && (steps.baseline.outcome == 'success' || steps.baseline.outcome == 'failure') }}
+        shell: bash
+        working-directory: Loom/Devkit/desktop
+        run: |
+          set -euo pipefail
+          host=()
+          if [[ "$RUNNER_OS" = Linux ]]; then host=(xvfb-run -a); fi
+          git -C ../.. apply ../test.patch
+          if "${host[@]}" swift test -j 3 --filter testClearingGlassSegmentsCancelsThePressEvenIfTheTitlesReturn 2>&1 | tee "$GITHUB_WORKSPACE/red.log"; then
+            echo "The regression test unexpectedly passed on the base commit"
+            exit 1
+          fi
+          grep -E 'testClearingGlassSegmentsCancelsThePressEvenIfTheTitlesReturn.*XCTAssert(True|Equal) failed' "$GITHUB_WORKSPACE/red.log"
+      - name: Verify the fix and the full desktop suite
+        if: ${{ !cancelled() && (steps.red.outcome == 'success' || steps.red.outcome == 'failure') }}
+        shell: bash
+        working-directory: Loom/Devkit/desktop
+        run: |
+          set -euo pipefail
+          host=()
+          if [[ "$RUNNER_OS" = Linux ]]; then host=(xvfb-run -a); fi
+          git -C ../.. apply ../fix.patch
+          git -C ../.. diff --check
+          "${host[@]}" swift test -j 3 --filter testClearingGlassSegmentsCancelsThePressEvenIfTheTitlesReturn 2>&1 | tee "$GITHUB_WORKSPACE/fixed.log"
+          grep -E 'Test Case .*testClearingGlassSegmentsCancelsThePressEvenIfTheTitlesReturn.* passed' "$GITHUB_WORKSPACE/fixed.log"
+          "${host[@]}" swift test -j 3 --skip-build 2>&1 | tee "$GITHUB_WORKSPACE/after.log"
