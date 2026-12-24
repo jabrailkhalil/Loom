@@ -1,0 +1,22 @@
+--- a/crates/gpui_renderer_wgpu/src/wgpu_renderer/effect.rs
++++ b/crates/gpui_renderer_wgpu/src/wgpu_renderer/effect.rs
+@@ -2056,7 +2056,18 @@
+     #[test]
+     fn effect_chain_reuses_targets_in_draw_order() -> anyhow::Result<()> {
+         let mut renderer = WgpuHeadlessRenderer::new()?;
+-        for slots in [[5, 4, 3, 2, 1, 0], [2, 4, 1, 5, 3, 0], [0, 1, 2, 3, 4, 5]] {
++        let mut orders = vec![[0, 1, 2, 3, 4, 5]];
++        for i in 0..6 {
++            for k in 0..orders.len() {
++                for j in i + 1..6 {
++                    let mut order = orders[k];
++                    order.swap(i, j);
++                    orders.push(order);
++                }
++            }
++        }
++        assert_eq!(orders.len(), 720);
++        for slots in orders {
+             let mut effect = inversion_chain(slots.len());
+             for step in &mut effect.steps {
+                 let EffectStep::Draw {
