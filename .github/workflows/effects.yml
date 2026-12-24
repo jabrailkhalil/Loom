@@ -1,0 +1,56 @@
+name: Measure whole-frame WGPU memory in fresh processes
+on:
+  push:
+    branches: [verify/wgpu-slots-frame-fe3badf8d4]
+permissions:
+  contents: read
+jobs:
+  effects:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_RELEASE_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      WGPU_BACKEND: vulkan
+      TARGET: crates/gpui_renderer_wgpu/src/wgpu_renderer/effect.rs
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/gpui
+          ref: fe3badf8d4b9230da7c8ca0464a06d823cd029cd
+          path: base
+          persist-credentials: false
+      - uses: ./base/.github/actions/linux-deps
+      - name: Build identical release harnesses and verify feature isolation
+        working-directory: base
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = fe3badf8d4b9230da7c8ca0464a06d823cd029cd
+          mkdir -m 700 "$RUNNER_TEMP/xdg"
+          echo "XDG_RUNTIME_DIR=$RUNNER_TEMP/xdg" >> "$GITHUB_ENV"
+          cp ../effects_memory.rs crates/gpui_renderer_wgpu/benches/
+          printf '\n[[bench]]\nname = "effects_memory"\nharness = false\n' >> crates/gpui_renderer_wgpu/Cargo.toml
+          cargo tree --locked -p gpui_renderer_wgpu --features bench-support -e normal,build,dev,features > ../graph
+          if grep -F 'feature "test-support"' ../graph; then exit 1; fi
+          for variant in base change; do
+            if [ "$variant" = change ]; then
+              git apply --whitespace=error-all ../fix.patch
+            fi
+            cargo build --locked --release -p gpui_renderer_wgpu --features bench-support --bench effects_memory --message-format=json-render-diagnostics > ../build.json
+            exe=$(jq -r 'select(.target.name=="effects_memory" and .executable!=null) | .executable' ../build.json | tail -1)
+            cp "$exe" "../bench-$variant"
+          done
+      - name: Smoke, quick run and alternating Full HD frames
+        run: timeout 300s python3 run.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frame-memory
+          path: |
+            measurements.json
+            graph
+          retention-days: 7
