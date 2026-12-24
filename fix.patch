@@ -1,0 +1,34 @@
+--- a/Sources/LoomUI/GPUIMirrorResources.swift
++++ b/Sources/LoomUI/GPUIMirrorResources.swift
+@@ -252,15 +252,17 @@
+ 
+     private func releaseTexts(in sink: GPUIDisplaySink) -> Bool {
+         var waiting = false
+-        var released = false
++        var expired: [ObjectIdentifier] = []
+         for (key, entry) in texts where entry.lastFrame != frame {
+             if GPUIPictureLifetime.waits(since: entry.lastFrame, at: frame) {
+                 waiting = true
+-                continue
+-            }
+-            texts[key] = nil
++            } else {
++                expired.append(key)
++            }
++        }
++        for key in expired {
++            guard let entry = texts.removeValue(forKey: key) else { continue }
+             remove(entry)
+-            released = true
+             sink.release(text: entry.resource)
+             for glyph in (entry.owner as? GPUIText)?.glyphs ?? [] {
+                 let key = ObjectIdentifier(glyph)
+@@ -271,7 +273,7 @@
+                 }
+             }
+         }
+-        if released, glyphs.count > Self.spareGlyphs {
++        if !expired.isEmpty, glyphs.count > Self.spareGlyphs {
+             for (key, entry) in glyphs where entry.uses == 0 {
+                 glyphs[key] = nil
+                 sink.release(glyph: entry.glyph.resource)

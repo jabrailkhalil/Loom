@@ -1,0 +1,48 @@
+--- a/Tests/LoomUITests/GPUITextTests.swift
++++ b/Tests/LoomUITests/GPUITextTests.swift
+@@ -282,6 +282,45 @@
+         XCTAssertEqual(mirror.resources.textCount, 0)
+     }
+ 
++    func testTextSweepReleasesIdleRowsWithoutReplacingLiveHandles() throws {
++        GPUIText.enabled = true
++        let view = try makeView("VStack { Text(\"aaaa\").font(size: 13).monospaced(); Text(\"aa\").font(size: 13).monospaced() }", theme: .light, density: 2)
++        let labels = texts(view)
++        XCTAssertEqual(labels.count, 2)
++        let first = try XCTUnwrap(labels.first?.gpuiText)
++        let second = try XCTUnwrap(labels.last?.gpuiText)
++        let resources = GPUIMirrorResources()
++        let sink = GPUIRecordingSink()
++        func draw(_ labels: [GPUIText]) -> [GPUIResource] {
++            resources.beginFrame()
++            let handles = labels.map { resources.text($0) }
++            resources.register(in: sink)
++            resources.release(in: sink)
++            return handles
++        }
++
++        let initial = draw([first, second])
++        XCTAssertNotEqual(initial[0], initial[1])
++        let activeGlyphs = Set(second.glyphs.map { ObjectIdentifier($0) })
++        XCTAssertFalse(activeGlyphs.isEmpty)
++        XCTAssertEqual(draw([second]), [initial[1]])
++        XCTAssertEqual(resources.textCount, 2)
++        XCTAssertTrue(resources.hasPendingWork)
++        XCTAssertEqual(draw([second]), [initial[1]])
++        XCTAssertEqual(resources.textCount, 1)
++        XCTAssertFalse(resources.hasPendingWork)
++        XCTAssertGreaterThanOrEqual(resources.glyphCount, activeGlyphs.count)
++        let restored = draw([first, second])
++        XCTAssertNotEqual(restored[0], initial[0])
++        XCTAssertEqual(restored[1], initial[1])
++        XCTAssertEqual(resources.textCount, 2)
++        _ = draw([])
++        XCTAssertEqual(resources.textCount, 2)
++        _ = draw([])
++        XCTAssertEqual(resources.textCount, 0)
++        XCTAssertFalse(resources.hasPendingWork)
++    }
++
+     func testOffscreenTextThatReachesIntoViewIsDrawn() throws {
+         GPUIText.enabled = true
+         for gravity in [CALayerContentsGravity.center, .resize] {

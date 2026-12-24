@@ -1,0 +1,146 @@
+name: Check GPUI text eviction and measure active scrolling on Metal
+on:
+  push:
+    branches: [verify/text-sweep-d7d1f99b0a1e]
+permissions:
+  contents: read
+jobs:
+  metal:
+    runs-on: macos-15-intel
+    timeout-minutes: 240
+    steps:
+      - name: Select a stable Swift 6.2 or newer toolchain for Data spans
+        run: |
+          set -euo pipefail
+          ls -d /Applications/Xcode*.app
+          export DEVELOPER_DIR="$(python3 - <<'PY'
+          from pathlib import Path
+          import re
+          versions = {tuple(map(int,m[1].split('.'))): p for p in Path('/Applications').glob('Xcode_*.app') if (m:=re.fullmatch(r'Xcode_(\d+(?:\.\d+)*)\.app',p.name))}
+          assert max(versions) >= (26,), versions
+          print(versions[max(versions)]/'Contents/Developer')
+          PY
+          )"
+          test -d "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          swift --version
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.3.3'
+      - name: Confirm the same native compiler for both trees
+        run: |
+          set -euo pipefail
+          swift --version | tee swift-version.txt
+          grep -Fi 'Swift version 6.3.3' swift-version.txt
+          test "$(uname -m)" = x86_64
+      - name: Require a usable Metal device
+        run: |
+          sw_vers
+          swift --version
+          swift -e 'import Metal; guard let gpu = MTLCreateSystemDefaultDevice(), let _ = gpu.makeCommandQueue() else { fatalError("No Metal command queue on this runner") }; print(gpu.name)'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: e2eecc645be2b464f8a11a76aaa0920f82be1bd7
+          path: base
+          persist-credentials: false
+      - name: Prepare identical checkouts except for text retirement
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = e2eecc645be2b464f8a11a76aaa0920f82be1bd7
+          git -C base worktree add --detach "$GITHUB_WORKSPACE/candidate" e2eecc645be2b464f8a11a76aaa0920f82be1bd7
+          git -C candidate apply --whitespace=error-all ../fix.patch
+          git -C candidate diff --check
+          test "$(git -C candidate diff --name-only)" = Sources/LoomUI/GPUIMirrorResources.swift
+      - name: Build the common GPUI bundle
+        run: bash base/Devkit/gpui/build.sh
+      - name: Load the GPUI bridge and create a real Metal surface
+        run: |
+          set -euo pipefail
+          export LOOM_GPUI_BUNDLE="$PWD/base/Devkit/gpui/target/LoomGPUI.bundle"
+          swift - <<'SWIFT'
+          import AppKit
+          import QuartzCore
+          guard let path = ProcessInfo.processInfo.environment["LOOM_GPUI_BUNDLE"],
+                let kind = Bundle(path: path)?.principalClass as? ValueTransformer.Type else {
+              fatalError("Missing GPUI bridge")
+          }
+          let bridge = kind.init()
+          let layer = CAMetalLayer()
+          guard let handle = bridge.transformedValue(["create", layer, 320, 240, 1.0] as [Any]) as? NSNumber,
+                handle.uint64Value != 0 else { fatalError("Cannot create the GPUI surface") }
+          guard (bridge.transformedValue(["destroy", handle] as [Any]) as? NSNumber)?.boolValue == true else {
+              fatalError("Cannot destroy the GPUI surface")
+          }
+          print("GPUI Metal surface created and released")
+          SWIFT
+      - name: Check text and glyph lifetime and deliberately retain an idle row
+        shell: bash
+        run: |
+          set -euo pipefail
+          export LOOM_GPUI_BUNDLE="$PWD/base/Devkit/gpui/target/LoomGPUI.bundle"
+          cat fix.patch regression.patch physics.patch | bash base/scripts/unsafe-diff.sh -
+          git -C candidate apply --whitespace=error-all ../regression.patch
+          git -C candidate diff --check
+          git -C candidate apply --reverse ../fix.patch
+          git -C candidate apply --whitespace=error-all ../physics.patch
+          git -C candidate diff --check
+          suite() {
+            swift test --package-path "$PWD/candidate" -j 3 --filter GPUITextTests 2>&1 | tee "$1.log"
+            grep -E "Test Case .*testTextSweepReleasesIdleRowsWithoutReplacingLiveHandles.* passed" "$1.log"
+            grep -E 'Executed [1-9][0-9]* tests, with 0 failures' "$1.log"
+          }
+          suite clean
+          git -C candidate apply ../fix.patch
+          suite fixed
+          sed -i '' 's/expired.append(key)/continue/' "candidate/Sources/LoomUI/GPUIMirrorResources.swift"
+          if swift test --package-path "$PWD/candidate" -j 3 --filter testTextSweepReleasesIdleRowsWithoutReplacingLiveHandles 2>&1 | tee mutant.log; then
+            echo "Stale texts went undetected"
+            exit 1
+          fi
+          grep -E 'testTextSweepReleasesIdleRowsWithoutReplacingLiveHandles.*XCTAssertEqual failed' mutant.log
+          git -C candidate restore --worktree -- Sources/LoomUI/GPUIMirrorResources.swift Tests/LoomUITests/GPUITextTests.swift Tests/Loom3DPhysicsTests/PhysicsTests.swift
+          git -C candidate apply ../fix.patch
+          test "$(git -C candidate diff --name-only)" = Sources/LoomUI/GPUIMirrorResources.swift
+          git -C candidate apply --reverse --check ../fix.patch
+      - name: Compile the clean release benchmark
+        env:
+          LOOM_BENCH: '1'
+        run: swift build -c release --package-path "$PWD/base" --scratch-path "$PWD/base/.build/bench" --product LoomLayoutBench
+      - name: Compile the candidate release benchmark
+        env:
+          LOOM_BENCH: '1'
+        run: swift build -c release --package-path "$PWD/candidate" --scratch-path "$PWD/candidate/.build/bench" --product LoomLayoutBench
+      - name: Run the unmodified GPUI duel on the same runner
+        run: |
+          set -euo pipefail
+          export LOOM_GPUI_BUNDLE="$PWD/base/Devkit/gpui/target/LoomGPUI.bundle"
+          mkdir -p reports
+          (
+            while sleep 300; do
+              date -u
+              ps -axo pid=,ppid=,etime=,time=,%cpu=,rss=,state=,comm= | awk '/LoomLayoutBench$/ { print "Bench PID, parent, elapsed, CPU time, CPU %, RSS, state:", $1,$2,$3,$4,$5,$6,$7 }'
+            done
+          ) &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true' EXIT
+          python3 -u candidate/tools/arena/arena duel --backend gpui --base "$PWD/base" --head "$PWD/candidate" --runs 3 --keep reports/metal --json reports/metal.json chatlist-live chat-fling-live
+          for side in base head; do
+            for scene in chatlist-live chat-fling-live; do
+              jq -e --arg scene "$scene" '.benches[$scene] | .failed == {} and (.tracks.memory.batches | length) >= 2' "reports/metal/$side.json"
+              jq --arg scene "$scene" '.benches[$scene].tracks | map_values({median,p95,noise})' "reports/metal/$side.json"
+            done
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && hashFiles('reports/**/*.json') != ''
+        with:
+          name: text-sweep-measurements
+          path: |
+            reports/metal.json
+            reports/metal/base.json
+            reports/metal/head.json
+          retention-days: 7
