@@ -1,0 +1,42 @@
+--- a/Sources/LoomUI/GPUIFlatScene.swift
++++ b/Sources/LoomUI/GPUIFlatScene.swift
+@@ -3,7 +3,7 @@
+ import LoomCore
+ 
+ final class GPUIFlatScene: GPUIDrawing {
+-    indirect enum Part {
++    enum Part {
+         case quad(GPUIQuad)
+         case image(LoomPixelImage, CGRect, source: CGRect, radius: Float, opacity: Float)
+         case text(GPUIText, CGRect)
+@@ -35,21 +35,26 @@
+         self.size = size
+         self.scale = scale
+         self.space = space
+-        parts = Self.parts(ops, scale: scale, space: space)
+         let bounds = CGRect(origin: .zero, size: size)
+-        needsClip = !parts.allSatisfy { $0.fits(in: bounds) }
++        var clips = false
++        parts = Self.parts(ops, scale: scale, space: space, bounds: bounds, needsClip: &clips)
++        needsClip = clips
+         Self.made += 1
+     }
+ 
+     func natural(contentsScale: CGFloat) -> CGSize { size }
+ 
+-    private static func parts(_ ops: [DrawOp], scale: CGFloat, space: LoomColorSpace) -> [Part] {
++    private static func parts(_ ops: [DrawOp], scale: CGFloat, space: LoomColorSpace,
++                              bounds: CGRect, needsClip: inout Bool) -> [Part] {
+         var parts: [Part] = []
+         parts.reserveCapacity(ops.count)
+         for op in ops {
+             if case let .translucent(_, opacity, inner) = op {
+-                if LoomGPUIFlatScenePlan.shouldIncludeGroup(opacity: Double(opacity)) { parts.append(.group(Float(opacity), Self.parts(inner, scale: scale, space: space))) }
++                guard LoomGPUIFlatScenePlan.shouldIncludeGroup(opacity: Double(opacity)) else { continue }
++                let children = Self.parts(inner, scale: scale, space: space, bounds: bounds, needsClip: &needsClip)
++                parts.append(.group(Float(opacity), children))
+             } else if let part = native(op, scale: scale, space: space) ?? drawn(op, scale: scale, space: space) {
++                if !needsClip && !part.fits(in: bounds) { needsClip = true }
+                 parts.append(part)
+             }
+         }

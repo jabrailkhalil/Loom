@@ -1,0 +1,29 @@
+--- a/Tests/LoomUITests/GPUIFlatSceneTests.swift
++++ b/Tests/LoomUITests/GPUIFlatSceneTests.swift
+@@ -82,6 +82,26 @@
+               let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: LoomRasterSpace.sRGB,
+                                   bitmapInfo: CGBitmapInfo(rawValue: LoomBitmap.bgra), provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return }
+         try? NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: folder).appendingPathComponent(name + ".png"))
++    }
++
++    func testOnlyVisiblePartsOfNestedGroupsNeedClipping() {
++        let bounds = CGRect(x: 0, y: 0, width: 40, height: 24)
++        let color = LoomTheme.rgb(0x2188DF)
++        func scene(_ rect: CGRect, opacity: CGFloat) -> GPUIFlatScene {
++            GPUIFlatScene([
++                .translucent(bounds, 0.5, [
++                    .translucent(bounds, opacity, [.fill(rect, color, 0, ellipse: false)])
++                ]),
++                .fill(bounds, color, 0, ellipse: false)
++            ], size: bounds.size, scale: 2, space: LoomRasterSpace.sRGB)
++        }
++
++        let outside = bounds.offsetBy(dx: 0.5, dy: 0)
++        XCTAssertFalse(scene(bounds, opacity: 0.5).needsClip)
++        XCTAssertFalse(scene(outside, opacity: 0).needsClip)
++        let clipped = scene(outside, opacity: 0.5)
++        XCTAssertTrue(clipped.needsClip)
++        XCTAssertEqual(clipped.parts.count, 2)
+     }
+ 
+     func testDrawnBadgesShareAnImageButOrdinaryAndLargeFillsStayNative() {
