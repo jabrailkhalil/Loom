@@ -1,0 +1,105 @@
+name: Bound coverage held for oversized GPUI labels
+on:
+  push:
+    branches: ['verify/glyph-bounds-ca45ba5a4350']
+permissions:
+  contents: read
+env:
+  BASE: 973c8bb23d7192aac213831b3fdcdd7d997d36e0
+  SOURCE: Devkit/gpui/src/desktop/glass.rs
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 88
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+          path: base
+      - name: Prepare desktop builds
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          git -C base worktree add --detach "$GITHUB_WORKSPACE/candidate" "$BASE"
+          bash base/scripts/unsafe-diff.sh - < candidate.patch
+          git -C candidate apply --whitespace=error-all ../candidate.patch
+          test "$(git -C candidate diff --name-only)" = "$SOURCE"
+          sudo apt-get update
+          sudo apt-get install -y time ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xvfb xauth zlib1g-dev
+      - name: Confirm baseline and detect excessive work for rejected labels
+        run: |
+          set -euo pipefail
+          cd base
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          test -z "$(git status --porcelain)"
+          xvfb-run -a cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture desktop::glass:: -- --test-threads=1 2>&1 | tee ../clean.log
+          grep -E 'test result: ok. [1-9][0-9]* passed; 0 failed' ../clean.log
+          git apply --whitespace=error-all ../regression.patch
+          git apply --whitespace=error-all ../sample.patch
+          cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture --no-run --message-format=json > ../baseline.json
+          python3 - <<'PY'
+          import json, shutil
+          paths = [obj["executable"] for line in open("../baseline.json") if (obj:=json.loads(line)).get("executable") and obj.get("profile",{}).get("test")]
+          assert len(paths) == 1, paths
+          shutil.copy2(paths[0], "../before")
+          PY
+          if xvfb-run -a ../before desktop::glass::tests:: --test-threads=1 2>&1 | tee ../red.log; then exit 1; fi
+          grep -F 'oversized_label_stops_resolving_glyphs_and_clears_the_previous_mask ... FAILED' ../red.log
+          grep -F 'scratch.glyph_tick - start < long.len() as u64' ../red.log
+          grep -F 'label_mask_accepts_the_exact_limit_in_either_direction ... ok' ../red.log
+          grep -F '1 failed;' ../red.log
+      - name: Compare release peak RSS of the same rejection path on X11
+        run: |
+          set -euo pipefail
+          cd candidate
+          echo "47336abdd46955ee8e770355810ba701f0fbabd172831cd3b7ac2441fe6acf15  $SOURCE" | sha256sum -c
+          git apply --whitespace=error-all ../sample.patch
+          git diff --check
+          git diff | bash scripts/unsafe-diff.sh -
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture --no-run --message-format=json > ../candidate.json
+          python3 - <<'PY'
+          import json, shutil
+          paths = [obj["executable"] for line in open("../candidate.json") if (obj:=json.loads(line)).get("executable") and obj.get("profile",{}).get("test")]
+          assert len(paths) == 1, paths
+          shutil.copy2(paths[0], "../after")
+          PY
+          cd ..
+          for tree in before after after before before after; do
+            xvfb-run -a /usr/bin/time -ao "$tree.rss" -f '%M' "./$tree" desktop::glass::tests::large_label_memory_sample --exact --nocapture --test-threads=1 | tee -a "$tree.log"
+          done
+          python3 - <<'PY'
+          import statistics
+          samples=[]
+          outputs=[]
+          for tree in ("before","after"):
+              values=[int(row) for row in open(tree+".rss")]
+              assert len(values)==3
+              samples.append(statistics.median(values))
+              outputs.extend(row.split("Full label advance ")[1] for row in open(tree+".log") if "Full label advance " in row)
+              print(tree,"peak RSS in KiB",values,"median",samples[-1])
+          assert len(outputs)==6 and len(set(outputs))==1
+          print("Difference in median peak RSS in KiB",samples[0]-samples[1])
+          PY
+      - name: Test the exact candidate without the measurement helper
+        run: |
+          set -euo pipefail
+          cd candidate
+          git apply --reverse ../sample.patch
+          echo "47336abdd46955ee8e770355810ba701f0fbabd172831cd3b7ac2441fe6acf15  $SOURCE" | sha256sum -c
+          test "$(git diff --name-only)" = "$SOURCE"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          xvfb-run -a cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture desktop::glass:: -- --test-threads=1 2>&1 | tee ../green.log
+          grep -F 'oversized_label_stops_resolving_glyphs_and_clears_the_previous_mask ... ok' ../green.log
+          grep -F 'label_mask_accepts_the_exact_limit_in_either_direction ... ok' ../green.log
+          grep -E 'test result: ok. [1-9][0-9]* passed; 0 failed' ../green.log
+          xvfb-run -a cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture -- --test-threads=1 2>&1 | tee ../full.log
+          grep -E 'test result: ok. [1-9][0-9]* passed; 0 failed' ../full.log

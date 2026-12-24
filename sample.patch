@@ -1,0 +1,38 @@
+--- a/Devkit/gpui/src/desktop/glass.rs
++++ b/Devkit/gpui/src/desktop/glass.rs
+@@ -839,6 +839,35 @@
+ 
+     #[cfg(feature = "capture")]
+     #[test]
++    fn large_label_memory_sample() {
++        use gpui::{AppContext, TestAppContext};
++
++        let _guard = crate::desktop::media::tests::exclusive();
++        let mut cx = TestAppContext::builder().with_text_system(gpui_platform::current_text_system()).build();
++        let handle = cx.open_window(
++            gpui::size(px(320.), px(240.)),
++            crate::desktop::window::screen_view,
++        );
++        cx.update_window(handle.into(), |_, window, _| {
++            let mut scratch = LabelScratch::default();
++            let long = "W".repeat(64);
++            let result = rasterize(window.text_system(), Label {
++                text: &long,
++                face: font("IBM Plex Sans"),
++                size: 400.,
++                scale: 2.5,
++                origin: [0., 0.],
++                light: false,
++            }, &mut scratch);
++            assert!(result.advance > MAX_MASK_SIDE as f32);
++            assert_eq!((result.width, result.height), (0, 0));
++            assert!(scratch.mask.is_empty());
++            println!("Full label advance {}, mask {} x {}", result.advance, result.width, result.height);
++        }).unwrap();
++    }
++
++    #[cfg(feature = "capture")]
++    #[test]
+     fn label_mask_sanitizes_newlines_identically_to_spaces_and_reuses_mask_allocation() {
+         use gpui::{AppContext, TestAppContext};
+ 

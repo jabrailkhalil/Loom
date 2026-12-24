@@ -1,0 +1,64 @@
+--- a/Devkit/gpui/src/desktop/glass.rs
++++ b/Devkit/gpui/src/desktop/glass.rs
+@@ -782,6 +782,61 @@
+         assert!(mask.capacity() <= MAX_MASK_SCRATCH);
+     }
+ 
++    #[test]
++    fn label_mask_accepts_the_exact_limit_in_either_direction() {
++        for sign in [-1, 1] {
++            let at_limit = glyph([sign * (MAX_MASK_SIDE - 2), 0], 91);
++            let (_, extent, pixels) = compose(&[glyph([0, 0], 73), at_limit]).unwrap();
++            assert_eq!(extent, [MAX_MASK_SIDE, 1]);
++            assert_eq!(pixels.len(), MAX_MASK_SIDE as usize);
++            let outside = glyph([sign * (MAX_MASK_SIDE - 1), 0], 91);
++            assert!(compose(&[glyph([0, 0], 73), outside]).is_none());
++        }
++    }
++
++    #[cfg(feature = "capture")]
++    #[test]
++    fn oversized_label_stops_resolving_glyphs_and_clears_the_previous_mask() {
++        use gpui::{AppContext, TestAppContext};
++
++        let _guard = crate::desktop::media::tests::exclusive();
++        let mut cx = TestAppContext::builder().with_text_system(gpui_platform::current_text_system()).build();
++        let handle = cx.open_window(
++            gpui::size(px(320.), px(240.)),
++            crate::desktop::window::screen_view,
++        );
++        cx.update_window(handle.into(), |_, window, _| {
++            let system = window.text_system();
++            let mut scratch = LabelScratch::default();
++            let render = |text: &str, scratch: &mut LabelScratch| {
++                rasterize(system, Label {
++                    text,
++                    face: font("IBM Plex Sans"),
++                    size: 96.,
++                    scale: 1.,
++                    origin: [0., 0.],
++                    light: false,
++                }, scratch)
++            };
++            let first = render("W", &mut scratch);
++            assert!(!scratch.mask.is_empty());
++            let start = scratch.glyph_tick;
++            let long = "W".repeat(256);
++            let rejected = render(&long, &mut scratch);
++            assert!(rejected.advance > MAX_MASK_SIDE as f32);
++            assert_eq!((rejected.width, rejected.height), (0, 0));
++            assert!(scratch.mask.is_empty());
++            assert!(scratch.glyphs.is_empty());
++            assert!(scratch.glyph_tick - start < long.len() as u64);
++            let last = render("W", &mut scratch);
++            assert_eq!(last, first);
++            assert!(!scratch.mask.is_empty());
++        })
++        .unwrap();
++        drop(cx);
++        surface::recycle();
++    }
++
+     #[cfg(feature = "capture")]
+     #[test]
+     fn label_mask_sanitizes_newlines_identically_to_spaces_and_reuses_mask_allocation() {
