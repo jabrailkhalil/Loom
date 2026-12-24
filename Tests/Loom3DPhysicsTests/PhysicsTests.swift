@@ -138,7 +138,11 @@ final class Loom3DPhysicsTests: XCTestCase {
     }
 
     func testPreparedHeightRangesMatchRefitsAtSignedScaleAndTileEdges() {
-        let samples = P3HeightSamples((0..<(34 * 40)).map { Float(($0 * 31) % 113 - 56) / 5 }, columns: 34, rows: 40, step: 0.37)
+        let heights = (0..<(34 * 40)).map { index -> Float in
+            let sample = (index * 31) % 113 - 56
+            return Float(sample) / 5
+        }
+        let samples = P3HeightSamples(heights, columns: 34, rows: 40, step: 0.37)
         let ranges = samples.patchHeightRanges()
         XCTAssertEqual(ranges.count, 4)
         let w = world()
