@@ -1,0 +1,39 @@
+--- a/crates/gpui_renderer_wgpu/src/wgpu_renderer/effect.rs
++++ b/crates/gpui_renderer_wgpu/src/wgpu_renderer/effect.rs
+@@ -2048,6 +2048,36 @@
+     }
+ 
+     #[test]
++    fn effect_chain_reuses_targets_in_draw_order() -> anyhow::Result<()> {
++        let mut renderer = WgpuHeadlessRenderer::new()?;
++        for slots in [[5, 4, 3, 2, 1, 0], [2, 4, 1, 5, 3, 0], [0, 1, 2, 3, 4, 5]] {
++            let mut effect = inversion_chain(slots.len());
++            for step in &mut effect.steps {
++                let EffectStep::Draw {
++                    target, bindings, ..
++                } = step
++                else {
++                    unreachable!()
++                };
++                if let EffectTarget::Texture { index, .. } = target {
++                    *index = slots[*index];
++                }
++                if let EffectBinding::Texture(index) = &mut bindings[1] {
++                    *index = slots[*index];
++                }
++            }
++            let mut scene = Scene::default();
++            scene.insert_primitive(quad(0., 0., 64., 64., gpui::red()));
++            paint(&mut scene, effect, 64.);
++            scene.finish();
++            let image = renderer.render_scene_to_image(&scene, size())?;
++            assert!(image.pixels().iter().all(|pixel| *pixel == CYAN));
++            assert_eq!(renderer.core.effects.pool.len(), 2, "slots: {slots:?}");
++        }
++        Ok(())
++    }
++
++    #[test]
+     fn later_mip_reads_keep_a_target_live() -> anyhow::Result<()> {
+         let mut renderer = WgpuHeadlessRenderer::new()?;
+         let mut effect = inversion_chain(3);

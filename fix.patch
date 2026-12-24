@@ -1,0 +1,49 @@
+--- a/crates/gpui_renderer_wgpu/src/wgpu_renderer/effect.rs
++++ b/crates/gpui_renderer_wgpu/src/wgpu_renderer/effect.rs
+@@ -495,18 +495,21 @@
+             check_texture(device, description)?;
+         }
+         let mut lifetimes = texture_lifetimes(descriptions, steps);
+-        let mut textures: Vec<wgpu::Texture> = Vec::with_capacity(descriptions.len());
+-        let mut indices = Vec::with_capacity(descriptions.len());
+-        for (slot, description) in descriptions.iter().enumerate() {
++        let mut order: SmallVec<[usize; 8]> = (0..descriptions.len()).collect();
++        if !lifetimes.is_empty() {
++            order.sort_unstable_by_key(|&slot| lifetimes[slot].clear);
++        }
++        let mut indices = vec![0; descriptions.len()];
++        for (position, &slot) in order.iter().enumerate() {
++            let description = &descriptions[slot];
+             if let Some(first) = lifetimes.get(slot).and_then(|life| life.clear)
+-                && let Some(previous) =
+-                    lifetimes[..slot].iter().enumerate().position(|(i, life)| {
+-                        life.clear.is_some() && life.last < first && descriptions[i] == *description
+-                    })
++                && let Some(previous) = order[..position].iter().copied().find(|&i| {
++                    let life = &lifetimes[i];
++                    life.clear.is_some() && life.last < first && descriptions[i] == *description
++                })
+             {
+                 lifetimes[previous].clear = None;
+-                textures.push(textures[previous].clone());
+-                indices.push(indices[previous]);
++                indices[slot] = indices[previous];
+                 continue;
+             }
+             let free = self
+@@ -528,9 +531,12 @@
+             pooled.in_use = true;
+             pooled.last_used = self.frame;
+             pooled.last_run = self.run;
+-            textures.push(pooled.texture.clone());
+-            indices.push(index);
+-        }
++            indices[slot] = index;
++        }
++        let textures = indices
++            .iter()
++            .map(|&index| self.pool[index].texture.clone())
++            .collect();
+         Ok((textures, indices))
+     }
+ 
