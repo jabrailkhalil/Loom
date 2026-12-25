@@ -1,0 +1,264 @@
+diff --git a/Sources/LoomUI/Renderer/Screen.swift b/Sources/LoomUI/Renderer/Screen.swift
+index 312c80279c3d59eb247547a269c418ae6cb26180..4e370f04c950dff042f80df1759e3bffd8aabfc5 100644
+--- a/Sources/LoomUI/Renderer/Screen.swift
++++ b/Sources/LoomUI/Renderer/Screen.swift
+@@ -1453,14 +1453,15 @@
+         let field = focused ?? kept ?? Field(e, texts: painter.texts, session: 0, since: clock.now)
+         let shown = focused == nil && e.kind == .searchField ? nil : field
+         let layout = FieldLayout(e, type, field: shown, texts: painter.texts)
+-        if scrolls, shown != nil, scroll(field, e, layout, by: TextDrag.pull(local, in: layout.area)) {
++        let point = fieldPoint(local, e, layout)
++        if scrolls, shown != nil, scroll(field, e, layout, by: TextDrag.pull(point, in: layout.area)) {
+             drag.cancelScroll = clock.schedule(0.05) { [weak self, weak drag] in
+                 guard let self, let drag, self.painter.textDrag === drag else { return }
+                 self.aim(drag, at: p, modifiers: modifiers)
+                 loom_host_redraw()
+             }
+         }
+-        drag.aim(at: FieldLayout(e, type, field: shown, texts: painter.texts).spot(local), in: field)
++        drag.aim(at: FieldLayout(e, type, field: shown, texts: painter.texts).spot(point), in: field)
+     }
+ 
+     private func drop(_ drag: TextDrag, at p: CGPoint, modifiers: UInt32) {
+@@ -1493,7 +1494,8 @@
+     private func holdsSelection(_ field: Field, _ e: Element, at local: CGPoint) -> Bool {
+         guard e.kind != .codeField, !Field.secret(e), !field.edit.selection.isEmpty else { return false }
+         let layout = FieldLayout(e, type, field: field, texts: painter.texts)
+-        return layout.area.contains(local) && layout.rects(field.edit.selection).contains { $0.contains(local) }
++        let point = fieldPoint(local, e, layout)
++        return layout.area.contains(point) && layout.rects(field.edit.selection).contains { $0.contains(point) }
+     }
+ 
+     @discardableResult
+@@ -2021,7 +2023,8 @@
+     private func select(in field: Field, _ e: Element, to p: CGPoint) {
+         cancelDragScroll()
+         guard let local = inside(p, of: e) else { return }
+-        let layout = FieldLayout(e, type, field: field, texts: painter.texts), area = layout.area, shift = field.shift
++        let layout = FieldLayout(e, type, field: field, texts: painter.texts), shift = field.shift
++        let area = layout.area.offsetBy(dx: fieldShift(e, layout), dy: 0)
+         let shown = CGPoint(x: min(max(local.x, area.minX), area.maxX), y: min(max(local.y, area.minY), area.maxY))
+         let scrolls = scroll(field, e, layout, by: CGPoint(x: local.x - shown.x, y: local.y - shown.y))
+         let reached = window(e).apply(CGPoint(x: field.shift == shift ? local.x : shown.x, y: shown.y))
+@@ -3046,12 +3049,25 @@
+         return fieldCount > 1
+     }
+ 
++    private func fieldShift(_ e: Element, _ layout: FieldLayout) -> CGFloat {
++        guard let search = layout.search, let icon = search.icon, let slide = e.renderObject as? SearchSlide else { return 0 }
++        return CGFloat(slide.displacement(to: Double(icon.minX), focused: search.model.state == .focus, still: painter.reducesMotion, at: painter.time))
++    }
++
++    private func fieldPoint(_ local: CGPoint, _ e: Element, _ layout: FieldLayout) -> CGPoint {
++        CGPoint(x: local.x - fieldShift(e, layout), y: local.y)
++    }
++
+     private func spot(_ e: Element, _ field: Field, _ p: CGPoint) -> FieldSpot {
+-        inside(p, of: e).map { FieldLayout(e, type, field: field, texts: painter.texts).spot($0) } ?? FieldSpot(offset: 0, line: 0)
++        guard let local = inside(p, of: e) else { return FieldSpot(offset: 0, line: 0) }
++        let layout = FieldLayout(e, type, field: field, texts: painter.texts)
++        return layout.spot(fieldPoint(local, e, layout))
+     }
+ 
+     private func character(_ e: Element, _ field: Field, under p: CGPoint) -> Int {
+-        inside(p, of: e).map { FieldLayout(e, type, field: field, texts: painter.texts).character(under: $0) } ?? 0
++        guard let local = inside(p, of: e) else { return 0 }
++        let layout = FieldLayout(e, type, field: field, texts: painter.texts)
++        return layout.character(under: fieldPoint(local, e, layout))
+     }
+ 
+     private func clears(_ e: Element, at local: CGPoint) -> Bool {
+@@ -3545,7 +3561,8 @@
+         var rect = layout.caret(range.lowerBound)
+         if !range.isEmpty, let first = layout.rects(range).first { rect = first }
+         let left = min(max(rect.minX, area.minX), area.maxX), top = min(max(rect.minY, area.minY), area.maxY)
+-        return window(e).then(placement).bounds(CGRect(x: left, y: top, width: max(0, min(rect.maxX, area.maxX) - left), height: max(0, min(rect.maxY, area.maxY) - top)))
++        let clipped = CGRect(x: left, y: top, width: max(0, min(rect.maxX, area.maxX) - left), height: max(0, min(rect.maxY, area.maxY) - top))
++        return window(e).then(placement).bounds(clipped.offsetBy(dx: fieldShift(e, layout), dy: 0))
+     }
+ 
+     public func index(_ session: UInt32, _ p: CGPoint) -> Int? {
+diff --git a/Sources/LoomUI/Renderer/Search.swift b/Sources/LoomUI/Renderer/Search.swift
+index c813258ac00f9e8a69d55d0cda8616dd56b3d336..9e98227c94c534c97642cceff1e7bc4ee62439a0 100644
+--- a/Sources/LoomUI/Renderer/Search.swift
++++ b/Sources/LoomUI/Renderer/Search.swift
+@@ -65,16 +65,21 @@
+         return slide
+     }
+ 
++    func displacement(to x: Double, focused: Bool, still: Bool, at time: Double) -> Double {
++        guard let target, !still else { return 0 }
++        if focused != self.focused { return target + remaining(at: time) - x }
++        return target == x ? remaining(at: time) : 0
++    }
++
+     func offset(to x: Double, focused: Bool, still: Bool, at time: Double) -> Double {
+-        if let target, focused != self.focused, !still {
+-            from = target + remaining(at: time) - x
++        let shift = displacement(to: x, focused: focused, still: still, at: time)
++        if focused != self.focused || x != target || still {
++            from = shift
+             start = time
+-        } else if x != target || still {
+-            from = 0
+         }
+         target = x
+         self.focused = focused
+-        return remaining(at: time)
++        return shift
+     }
+ 
+     private func remaining(at time: Double) -> Double {
+diff --git a/Devkit/desktop/Tests/ime/check.py b/Devkit/desktop/Tests/ime/check.py
+index 82148af854d38270dca616bcc82170d171ba399a..e1b2806cd5712cca5786febd63fcbd49206adfe6 100644
+--- a/Devkit/desktop/Tests/ime/check.py
++++ b/Devkit/desktop/Tests/ime/check.py
+@@ -109,7 +109,10 @@ def replay(app):
+ 
+         def draw(steps, scale, document=folder / "demo/input.loom"):
+             command = [program, document, "--verbose", "--size", "420x560", "--scale", str(scale), *steps, "--shot", image]
++            image.unlink(missing_ok=True)
+             done = subprocess.run(command, stderr=subprocess.PIPE, timeout=120, check=True)
++            if not image.is_file():
++                raise SystemExit("Missing screenshot for the current replay step")
+             trace.write_bytes(done.stderr)
+             return [match for match in map(FIELD.search, lines(trace)) if match]
+ 
+@@ -135,9 +138,16 @@ def replay(app):
+         print("same" if blurred else "DIFFERENT", "blur and secure field")
+         start = ["--click", "200,133"]
+         place = ["--commit", "e\u0301W", "--key", "left"]
+-        cold = draw(start + place, 1)[-1]
+-        warm = draw(start + ["--commit", "\u00e9W", "--key", "backspace", "--key", "backspace", *place], 1)[-1]
++        retype = ["--commit", "\u00e9W", "--key", "backspace", "--key", "backspace", *place]
++        first = draw(start + place, 1)[-1]
++        failed |= caret(trace, image, 1)
++        second = draw(start + retype, 1)[-1]
++        failed |= caret(trace, image, 1)
++        settled = ["--wait", "0.25"]
++        cold = draw(start + place + settled, 1)[-1]
++        warm = draw(start + retype + settled, 1)[-1]
+         same = cold.group(2, 3, 4, 7) == warm.group(2, 3, 4, 7)
++        same &= first.group(2, 3, 4) == second.group(2, 3, 4) == cold.group(2, 3, 4)
+         failed |= not same
+         print("same" if same else "DIFFERENT", "caret after retyping equivalent text")
+         note = ["--click", "200,175", "--commit"]
+@@ -173,10 +183,11 @@ def replay(app):
+             for keys in ([], ["up"] * 11, ["up"] * 11 + ["down"] * 7):
+                 draw([*note, "\n".join(["abcd"] * 12), *(v for key in keys for v in ("--key", key))], scale)
+                 failed |= caret(trace, image, scale)
+-            for steps in (["--click", "200,133", "--wait", "0.25", "--commit", "東京", "--preedit", "にほん@1,1"],
+-                          ["--click", "200,175", "--commit", "one", "--key", "enter", "--preedit", "に"]):
+-                draw(steps, scale)
++            for wait in ([], ["--wait", "0.10"], ["--wait", "0.25"]):
++                draw(["--click", "200,133", *wait, "--commit", "東京", "--preedit", "にほん@1,1"], scale)
+                 failed |= caret(trace, image, scale)
++            draw(["--click", "200,175", "--commit", "one", "--key", "enter", "--preedit", "に"], scale)
++            failed |= caret(trace, image, scale)
+     return failed
+ 
+ 
+diff --git a/Devkit/desktop/Tests/LoomDesktopTests/SearchIMETests.swift b/Devkit/desktop/Tests/LoomDesktopTests/SearchIMETests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..0edb48ba04315e69384691c8fc2c8f8bdfb3d953
+--- /dev/null
++++ b/Devkit/desktop/Tests/LoomDesktopTests/SearchIMETests.swift
+@@ -0,0 +1,98 @@
++@testable import LoomDesktop
++@testable import LoomRenderer
++import LoomCompiler
++import LoomCore
++import XCTest
++
++final class SearchIMETests: XCTestCase {
++    private let size = CGSize(width: 420, height: 40)
++
++    private func focusedSearch(bound: Bool = false) throws -> Screen {
++        let demo = """
++        state query = ""
++        state edits = 0
++        state sent = ""
++        VStack {
++            SearchField(text: $query, placeholder: "Search").fillWidth().id("search").onChange { edits = edits + 1 }.onTap { sent = query }
++        }
++        """
++        let document = try LoomCompiler.compile(bound ? demo : #"VStack { SearchField("Search").fillWidth().id("search") }"#)
++        let screen = try Screen(document: document, title: "", size: size, state: [:])
++        screen.frame(size, scale: 1, time: 0)
++        XCTAssertTrue(screen.focus(on: "search"))
++        return screen
++    }
++
++    func testEquivalentTextHasTheSameCaretAtTheSameFocusTime() throws {
++        prepareDesktopText()
++        let previous = LoomStandardLibrary.reduceMotionOverride
++        defer { LoomStandardLibrary.reduceMotionOverride = previous }
++        LoomStandardLibrary.reduceMotionOverride = false
++        func caret(bound: Bool, retyping: Bool) throws -> CGFloat {
++            let screen = try focusedSearch(bound: bound)
++            let field = try XCTUnwrap(screen.painter.field)
++            func draw() { screen.frame(size, scale: 1, time: 0) }
++            draw()
++            if retyping {
++                screen.edit(0, session: field.session, range: nil, text: "\u{e9}W", selected: nil)
++                draw()
++                for _ in 0..<2 {
++                    screen.key("backspace", modifiers: 0)
++                    draw()
++                }
++            }
++            screen.edit(0, session: field.session, range: nil, text: "e\u{301}W", selected: nil)
++            draw()
++            screen.key("left", modifiers: 0)
++            draw()
++            XCTAssertEqual(Array(field.edit.text.utf16), Array("e\u{301}W".utf16))
++            if bound {
++                let query = try XCTUnwrap(screen.runtime.value(of: "query")?.asString)
++                XCTAssertEqual(Array(query.utf16), Array("e\u{301}W".utf16))
++                XCTAssertGreaterThan(try XCTUnwrap(screen.runtime.value(of: "edits")?.asInt), 0)
++            }
++            XCTAssertEqual(field.edit.anchor, 2)
++            XCTAssertEqual(field.edit.caret, 2)
++            return try XCTUnwrap(screen.caret(field.session, 2..<2)).minX
++        }
++        for bound in [false, true] {
++            XCTAssertEqual(try caret(bound: bound, retyping: false), try caret(bound: bound, retyping: true))
++        }
++    }
++
++    func testCaretAndHitTestingFollowTheSearchPrompt() throws {
++        prepareDesktopText()
++        let previous = LoomStandardLibrary.reduceMotionOverride
++        defer { LoomStandardLibrary.reduceMotionOverride = previous }
++        LoomStandardLibrary.reduceMotionOverride = false
++        let screen = try focusedSearch()
++        let field = try XCTUnwrap(screen.painter.field)
++        let element = try XCTUnwrap(field.element)
++        let idle = FieldLayout(element, screen.type, field: nil, texts: screen.painter.texts)
++        let start = try XCTUnwrap(idle.search?.icon).minX
++        let empty = FieldLayout(element, screen.type, field: field, texts: screen.painter.texts)
++        let distance = start - (try XCTUnwrap(empty.search?.icon)).minX
++        XCTAssertGreaterThan(distance, 50)
++        let beforePaint = try XCTUnwrap(screen.caret(field.session, 0..<0))
++        let origin = screen.window(element).bounds(empty.caret(0).offsetBy(dx: distance, dy: 0))
++        XCTAssertEqual(beforePaint.minX, origin.minX, accuracy: 0.001)
++        screen.frame(size, scale: 1, time: 0)
++        screen.type("one two")
++        let curve = LoomTimingCurve(.named("easeOut"))
++        for time in [0.0, 0.1, 0.25] {
++            screen.frame(size, scale: 1, time: time)
++            let layout = FieldLayout(element, screen.type, field: field, texts: screen.painter.texts)
++            let shift = distance * CGFloat(1 - curve.value(at: min(time / 0.2, 1)))
++            let caret = layout.caret(1).offsetBy(dx: shift, dy: 0)
++            let point = screen.window(element).apply(CGPoint(x: caret.minX, y: caret.midY))
++            let reported = try XCTUnwrap(screen.caret(field.session, 1..<1))
++            XCTAssertEqual(reported.minX, point.x, accuracy: 0.001)
++            XCTAssertEqual(screen.index(field.session, point), 1)
++            if time == 0 {
++                screen.down(point, button: 0, clicks: 2, modifiers: 0)
++                screen.up(point, button: 0, clicks: 2, modifiers: 0)
++                XCTAssertEqual(field.edit.selection, 0..<3)
++            }
++        }
++    }
++}

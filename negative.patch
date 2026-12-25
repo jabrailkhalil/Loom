@@ -1,0 +1,104 @@
+diff --git a/Devkit/desktop/Tests/LoomDesktopTests/SearchIMETests.swift b/Devkit/desktop/Tests/LoomDesktopTests/SearchIMETests.swift
+new file mode 100644
+index 0000000000000000000000000000000000000000..0edb48ba04315e69384691c8fc2c8f8bdfb3d953
+--- /dev/null
++++ b/Devkit/desktop/Tests/LoomDesktopTests/SearchIMETests.swift
+@@ -0,0 +1,98 @@
++@testable import LoomDesktop
++@testable import LoomRenderer
++import LoomCompiler
++import LoomCore
++import XCTest
++
++final class SearchIMETests: XCTestCase {
++    private let size = CGSize(width: 420, height: 40)
++
++    private func focusedSearch(bound: Bool = false) throws -> Screen {
++        let demo = """
++        state query = ""
++        state edits = 0
++        state sent = ""
++        VStack {
++            SearchField(text: $query, placeholder: "Search").fillWidth().id("search").onChange { edits = edits + 1 }.onTap { sent = query }
++        }
++        """
++        let document = try LoomCompiler.compile(bound ? demo : #"VStack { SearchField("Search").fillWidth().id("search") }"#)
++        let screen = try Screen(document: document, title: "", size: size, state: [:])
++        screen.frame(size, scale: 1, time: 0)
++        XCTAssertTrue(screen.focus(on: "search"))
++        return screen
++    }
++
++    func testEquivalentTextHasTheSameCaretAtTheSameFocusTime() throws {
++        prepareDesktopText()
++        let previous = LoomStandardLibrary.reduceMotionOverride
++        defer { LoomStandardLibrary.reduceMotionOverride = previous }
++        LoomStandardLibrary.reduceMotionOverride = false
++        func caret(bound: Bool, retyping: Bool) throws -> CGFloat {
++            let screen = try focusedSearch(bound: bound)
++            let field = try XCTUnwrap(screen.painter.field)
++            func draw() { screen.frame(size, scale: 1, time: 0) }
++            draw()
++            if retyping {
++                screen.edit(0, session: field.session, range: nil, text: "\u{e9}W", selected: nil)
++                draw()
++                for _ in 0..<2 {
++                    screen.key("backspace", modifiers: 0)
++                    draw()
++                }
++            }
++            screen.edit(0, session: field.session, range: nil, text: "e\u{301}W", selected: nil)
++            draw()
++            screen.key("left", modifiers: 0)
++            draw()
++            XCTAssertEqual(Array(field.edit.text.utf16), Array("e\u{301}W".utf16))
++            if bound {
++                let query = try XCTUnwrap(screen.runtime.value(of: "query")?.asString)
++                XCTAssertEqual(Array(query.utf16), Array("e\u{301}W".utf16))
++                XCTAssertGreaterThan(try XCTUnwrap(screen.runtime.value(of: "edits")?.asInt), 0)
++            }
++            XCTAssertEqual(field.edit.anchor, 2)
++            XCTAssertEqual(field.edit.caret, 2)
++            return try XCTUnwrap(screen.caret(field.session, 2..<2)).minX
++        }
++        for bound in [false, true] {
++            XCTAssertEqual(try caret(bound: bound, retyping: false), try caret(bound: bound, retyping: true))
++        }
++    }
++
++    func testCaretAndHitTestingFollowTheSearchPrompt() throws {
++        prepareDesktopText()
++        let previous = LoomStandardLibrary.reduceMotionOverride
++        defer { LoomStandardLibrary.reduceMotionOverride = previous }
++        LoomStandardLibrary.reduceMotionOverride = false
++        let screen = try focusedSearch()
++        let field = try XCTUnwrap(screen.painter.field)
++        let element = try XCTUnwrap(field.element)
++        let idle = FieldLayout(element, screen.type, field: nil, texts: screen.painter.texts)
++        let start = try XCTUnwrap(idle.search?.icon).minX
++        let empty = FieldLayout(element, screen.type, field: field, texts: screen.painter.texts)
++        let distance = start - (try XCTUnwrap(empty.search?.icon)).minX
++        XCTAssertGreaterThan(distance, 50)
++        let beforePaint = try XCTUnwrap(screen.caret(field.session, 0..<0))
++        let origin = screen.window(element).bounds(empty.caret(0).offsetBy(dx: distance, dy: 0))
++        XCTAssertEqual(beforePaint.minX, origin.minX, accuracy: 0.001)
++        screen.frame(size, scale: 1, time: 0)
++        screen.type("one two")
++        let curve = LoomTimingCurve(.named("easeOut"))
++        for time in [0.0, 0.1, 0.25] {
++            screen.frame(size, scale: 1, time: time)
++            let layout = FieldLayout(element, screen.type, field: field, texts: screen.painter.texts)
++            let shift = distance * CGFloat(1 - curve.value(at: min(time / 0.2, 1)))
++            let caret = layout.caret(1).offsetBy(dx: shift, dy: 0)
++            let point = screen.window(element).apply(CGPoint(x: caret.minX, y: caret.midY))
++            let reported = try XCTUnwrap(screen.caret(field.session, 1..<1))
++            XCTAssertEqual(reported.minX, point.x, accuracy: 0.001)
++            XCTAssertEqual(screen.index(field.session, point), 1)
++            if time == 0 {
++                screen.down(point, button: 0, clicks: 2, modifiers: 0)
++                screen.up(point, button: 0, clicks: 2, modifiers: 0)
++                XCTAssertEqual(field.edit.selection, 0..<3)
++            }
++        }
++    }
++}
