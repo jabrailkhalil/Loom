@@ -1,0 +1,43 @@
+name: Loom search IME verification
+on:
+  push:
+    branches: ['verify/ime-526c3f2971c7194e']
+permissions:
+  contents: read
+jobs:
+  linux:
+    if: github.repository == 'jabrailkhalil/Loom' && github.actor == 'jabrailkhalil' && github.ref == 'refs/heads/verify/ime-526c3f2971c7194e'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      LOOM_HOST_CAPTURE: '1'
+      LOOM_PORTABLE: '1'
+      LOOM_HOST_LIBRARY: ${{ github.workspace }}/app/Devkit/gpui/target/release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jabrailkhalil/Loom
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: '8891b47b4e8d608cd2124c0938bb72e5af319bda'
+          path: app
+          persist-credentials: false
+      - name: Check revision and install Linux host dependencies
+        run: |
+          test "$(git -C app rev-parse HEAD)" = '8891b47b4e8d608cd2124c0938bb72e5af319bda'
+          swift --version
+          rustc --version
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config fonts-dejavu-core fonts-noto-cjk
+      - name: Build the locked capture host
+        working-directory: app/Devkit/gpui
+        run: |
+          cargo rustc --release --locked --lib --crate-type cdylib --features capture -- -C link-arg=-Wl,-soname,libloom_gpui.so
+          test -s "$LOOM_HOST_LIBRARY/libloom_gpui.so"
+      - name: Verify the original suite, failing regression, fix and IME replay
+        run: |
+          export LD_LIBRARY_PATH="$LOOM_HOST_LIBRARY${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python3 -I -B check.py
