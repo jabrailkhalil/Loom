@@ -1,0 +1,46 @@
+--- a/Devkit/gpui/src/desktop/stage/drawing.rs
++++ b/Devkit/gpui/src/desktop/stage/drawing.rs
+@@ -575,6 +575,43 @@
+     }
+ 
+     #[test]
++    fn an_opaque_picture_releases_its_faded_copy_after_a_gap() {
++        reset();
++        begin(rect(0., 0., 100., 100.), 1.);
++        assert!(loom_drawing_begin(4, 4));
++        area(0., 0., 4., 4.);
++        loom_drawing_fill(RED, false);
++        assert!(loom_drawing_end(7, 0));
++        stage(|s| {
++            let drawings = &mut s.drawings;
++            let whole = drawings.image(7, 255).unwrap();
++            let faded = drawings.image(7, 128).unwrap();
++            let mut retired = Vec::new();
++            for opacity in [255, 255, 128, 255] {
++                let image = drawings.image(7, opacity).unwrap();
++                assert!(Arc::ptr_eq(&image, if opacity == 255 { &whole } else { &faded }));
++                drawings.sweep(|image| retired.push(image));
++                assert!(retired.is_empty());
++            }
++            assert!(Arc::ptr_eq(&drawings.image(7, 255).unwrap(), &whole));
++            drawings.sweep(|image| retired.push(image));
++            assert_eq!(retired.len(), 1);
++            assert!(Arc::ptr_eq(&retired[0], &faded));
++            assert!(Arc::ptr_eq(&drawings.image(7, 255).unwrap(), &whole));
++            let next = drawings.image(7, 128).unwrap();
++            assert!(!Arc::ptr_eq(&next, &faded));
++            assert_eq!(next.as_bytes(0), faded.as_bytes(0));
++            drawings.sweep(|image| retired.push(image));
++            assert_eq!(retired.len(), 1);
++            drawings.sweep(|image| retired.push(image));
++            assert_eq!(retired.len(), 3);
++            assert!(Arc::ptr_eq(&retired[1], &whole));
++            assert!(Arc::ptr_eq(&retired[2], &next));
++        });
++        reset();
++    }
++
++    #[test]
+     fn a_picture_is_drawn_once_faded_by_need_and_dropped_when_unseen() {
+         let paint = |x: f32, opacity: f32| loom_drawing_paint(7, x, 0., 4., 4., x, 0., 4., 4., 0., 0., 0., 0., opacity);
+         let sweep = || {

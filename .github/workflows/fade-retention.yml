@@ -1,0 +1,83 @@
+name: Check GPUI drawing retention after opacity settles
+on:
+  push:
+    branches: ['verify/drawing-bgra-53e793523213']
+permissions:
+  contents: read
+env:
+  BASE: 53e793523213b0dd63dd6d03d19bf07a665f4c99
+  SOURCE: Devkit/gpui/src/desktop/stage/drawing.rs
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 88
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: TelegramMessenger/Loom
+          ref: ${{ env.BASE }}
+          persist-credentials: false
+          path: base
+      - name: Prepare desktop builds
+        run: |
+          set -euo pipefail
+          test "$(git -C base rev-parse HEAD)" = "$BASE"
+          git -C base worktree add --detach "$GITHUB_WORKSPACE/candidate" "$BASE"
+          bash base/scripts/unsafe-diff.sh - < candidate.patch
+          git -C candidate apply --whitespace=error-all ../candidate.patch
+          test "$(git -C candidate diff --name-only)" = "$SOURCE"
+          sudo apt-get update
+          sudo apt-get install -y time ffmpeg libasound2-dev libfontconfig-dev libwayland-dev libx11-xcb-dev libxcb-randr0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev mesa-vulkan-drivers pkg-config xvfb xauth zlib1g-dev
+      - name: Reproduce the stale faded drawing on a clean revision
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          cd base
+          test -z "$(git status --porcelain)"
+          verify_drawings() {
+            xvfb-run -a cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture desktop::stage::drawing::tests:: -- --test-threads=1 --nocapture
+          }
+          verify_drawings 2>&1 | tee ../clean.log
+          grep -F 'a_picture_is_drawn_once_faded_by_need_and_dropped_when_unseen ... ok' ../clean.log
+          git apply --whitespace=error-all ../regression.patch
+          git apply --whitespace=error-all ../measure.patch
+          if verify_drawings 2>&1 | tee ../red.log; then exit 1; fi
+          grep -F 'an_opaque_picture_releases_its_faded_copy_after_a_gap' ../red.log
+          grep -F 'left: 0' ../red.log
+          grep -F 'right: 1' ../red.log
+          grep -F '1 failed;' ../red.log
+          grep -F 'Retained drawing bytes 33554432' ../red.log
+      - name: Compare retained drawing bytes in Release
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          cd candidate
+          echo "fba70e66dec56887bbabe94d4c704b2c3771d18cdf9112271b05b0da82485916  $SOURCE" | sha256sum -c
+          git apply --whitespace=error-all ../measure.patch
+          git diff --check
+          git diff | bash scripts/unsafe-diff.sh -
+          xvfb-run -a cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture desktop::stage::drawing::tests:: -- --test-threads=1 --nocapture 2>&1 | tee ../green.log
+          grep -F 'Retained drawing bytes 16777216' ../green.log
+          grep -F 'an_opaque_picture_releases_its_faded_copy_after_a_gap ... ok' ../green.log
+          git apply --reverse ../measure.patch
+          echo "fba70e66dec56887bbabe94d4c704b2c3771d18cdf9112271b05b0da82485916  $SOURCE" | sha256sum -c
+      - name: Require alternating reuse and verify the full GPUI bridge
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/rust"
+          export CARGO_PROFILE_RELEASE_LTO=thin
+          cd candidate
+          sed -i 's/held.faded_age > 2/held.faded_age > 1/' "$SOURCE"
+          if xvfb-run -a cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture an_opaque_picture_releases_its_faded_copy_after_a_gap -- --test-threads=1 2>&1 | tee ../mutant.log; then exit 1; fi
+          grep -F 'retired.is_empty()' ../mutant.log
+          sed -i 's/held.faded_age > 1/held.faded_age > 2/' "$SOURCE"
+          echo "fba70e66dec56887bbabe94d4c704b2c3771d18cdf9112271b05b0da82485916  $SOURCE" | sha256sum -c
+          test "$(git diff --name-only)" = "$SOURCE"
+          xvfb-run -a cargo test --manifest-path Devkit/gpui/Cargo.toml --release --locked --lib --features capture -- --test-threads=1 2>&1 | tee ../full.log
+          grep -F 'an_opaque_picture_releases_its_faded_copy_after_a_gap ... ok' ../full.log
+          grep -E 'test result: ok. [1-9][0-9]* passed; 0 failed' ../full.log
