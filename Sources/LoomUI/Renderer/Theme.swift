@@ -1,8 +1,5 @@
 import Foundation
 import LoomCore
-#if os(Windows)
-import WinSDK
-#endif
 
 public struct Ink: Hashable {
     public var r, g, b, a: Double
@@ -242,9 +239,6 @@ public enum Log {
 
     public static func warn(_ text: String) {
         record?(text)
-        #if os(Windows)
-        guard let handle = GetStdHandle(STD_ERROR_HANDLE), handle != INVALID_HANDLE_VALUE else { return }
-        #endif
-        try? FileHandle.standardError.write(contentsOf: Data(("LoomDesktop: " + text + "\n").utf8))
+        loomWriteStandardError("LoomDesktop: " + text + "\n")
     }
 }

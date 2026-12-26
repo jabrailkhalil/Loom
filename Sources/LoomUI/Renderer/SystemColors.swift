@@ -3,6 +3,7 @@ import AppKit
 
 enum SystemColors {
     static func inks(dark: Bool) -> [String: Ink] {
+        guard #available(macOS 11, *) else { return [:] }
         let colors: [String: NSColor] = ["systemBlue": .systemBlue, "systemTeal": .systemTeal, "systemOrange": .systemOrange, "systemYellow": .systemYellow]
         var inks: [String: Ink] = [:]
         NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
