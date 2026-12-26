@@ -1,0 +1,30 @@
+name: Check mixed SVG style priority
+on:
+  push:
+    branches: ['verify/svg-cascade-96f8d907110e4ad3']
+permissions:
+  contents: read
+jobs:
+  Styles:
+    if: github.repository == 'jabrailkhalil/Loom' && github.actor == 'jabrailkhalil' && github.ref == 'refs/heads/verify/svg-cascade-96f8d907110e4ad3'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: '411869a86767ef95c17ab6398cb04ed27016e7f1'
+          path: app
+          persist-credentials: false
+      - name: Import Swift signing keys
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Check clean main, candidate and mutation
+        working-directory: app
+        run: python3 -B ../check.py
