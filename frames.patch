@@ -1,0 +1,12 @@
+diff --git a/Tests/LoomUIPortableTests/WindowFrameLinksTests.swift b/Tests/LoomUIPortableTests/WindowFrameLinksTests.swift
+--- a/Tests/LoomUIPortableTests/WindowFrameLinksTests.swift
++++ b/Tests/LoomUIPortableTests/WindowFrameLinksTests.swift
+@@ -447,7 +447,7 @@
+         XCTAssertTrue((18...20).contains(steps.count), "\(steps.count)")
+         XCTAssertGreaterThan(steps.min() ?? 0, 0)
+         XCTAssertEqual(times, times.sorted())
+-        XCTAssertEqual(steps.reduce(0, +), 20.0 / 144 + 1.0 / 144 - 1.0 / 60, accuracy: 0.003)
++        XCTAssertEqual(steps.reduce(0, +), 21.0 / 144.0 - 1.0 / 60.0, accuracy: 0.003)
+         XCTAssertEqual([first.frames.frameRate, second.frames.frameRate], [60, 144])
+         link.invalidate()
+         XCTAssertFalse(second.frames.isRunning)

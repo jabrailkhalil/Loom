@@ -1,0 +1,99 @@
+diff --git a/Sources/LoomCore/Library.swift b/Sources/LoomCore/Library.swift
+--- a/Sources/LoomCore/Library.swift
++++ b/Sources/LoomCore/Library.swift
+@@ -308,6 +308,18 @@
+     func loomFrames(maxFps: Double, _ tick: @escaping (Double) -> Void) -> () -> Void
+ }
+ 
++package func loomWriteStandardError(_ message: String) {
++    #if os(Windows)
++    guard let handle = GetStdHandle(STD_ERROR_HANDLE), handle != INVALID_HANDLE_VALUE else { return }
++    #endif
++    let text = Data(message.utf8)
++    if #available(macOS 10.15.4, iOS 13.4, tvOS 13.4, watchOS 6.2, *) {
++        try? FileHandle.standardError.write(contentsOf: text)
++    } else {
++        FileHandle.standardError.write(text)
++    }
++}
++
+ public final class LoomLibraries {
+     private struct Implementations<Body> {
+         var local: [String: Body] = [:]
+@@ -426,15 +438,7 @@
+     }
+ 
+     public static var onLateImplementation: (String) -> Void = { name in
+-        #if os(Windows)
+-        guard let handle = GetStdHandle(STD_ERROR_HANDLE), handle != INVALID_HANDLE_VALUE else { return }
+-        #endif
+-        let text = Data("Loom: \(name) was implemented after a document took its libraries, which goes on without it\n".utf8)
+-        if #available(macOS 10.15.4, iOS 13.4, tvOS 13.4, watchOS 6.2, *) {
+-            try? FileHandle.standardError.write(contentsOf: text)
+-        } else {
+-            FileHandle.standardError.write(text)
+-        }
++        loomWriteStandardError("Loom: \(name) was implemented after a document took its libraries, which goes on without it\n")
+     }
+ 
+     private var missed: Set<String> = []
+diff --git a/Sources/LoomUI/Renderer/Field.swift b/Sources/LoomUI/Renderer/Field.swift
+--- a/Sources/LoomUI/Renderer/Field.swift
++++ b/Sources/LoomUI/Renderer/Field.swift
+@@ -416,7 +416,7 @@
+         let first = max(prefix, block.start(line))
+         var last = min(prefix + edit.text.utf8.count, block.end(line))
+         if line + 1 < block.lines, !continues(line) {
+-            while last > first, let scalar = scalar(before: last), Character(scalar).isNewline { last -= scalar.utf8.count }
++            while last > first, let scalar = scalar(before: last), Character(scalar).isNewline { last -= UTF8.width(scalar) }
+         }
+         return first <= last ? first...last : nil
+     }
+diff --git a/Sources/LoomUI/Renderer/FoundText.swift b/Sources/LoomUI/Renderer/FoundText.swift
+--- a/Sources/LoomUI/Renderer/FoundText.swift
++++ b/Sources/LoomUI/Renderer/FoundText.swift
+@@ -44,7 +44,7 @@
+             for scalar in character.unicodeScalars {
+                 let glyph = block.glyph(line, byte)
+                 (left, right) = (min(left, glyph.left, glyph.right), max(right, glyph.left, glyph.right))
+-                byte += scalar.utf8.count
++                byte += UTF8.width(scalar)
+             }
+             return min(left, width)...min(right, width)
+         }
+diff --git a/Sources/LoomUI/Renderer/SystemColors.swift b/Sources/LoomUI/Renderer/SystemColors.swift
+--- a/Sources/LoomUI/Renderer/SystemColors.swift
++++ b/Sources/LoomUI/Renderer/SystemColors.swift
+@@ -3,6 +3,7 @@
+ 
+ enum SystemColors {
+     static func inks(dark: Bool) -> [String: Ink] {
++        guard #available(macOS 11, *) else { return [:] }
+         let colors: [String: NSColor] = ["systemBlue": .systemBlue, "systemTeal": .systemTeal, "systemOrange": .systemOrange, "systemYellow": .systemYellow]
+         var inks: [String: Ink] = [:]
+         NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
+diff --git a/Sources/LoomUI/Renderer/Theme.swift b/Sources/LoomUI/Renderer/Theme.swift
+--- a/Sources/LoomUI/Renderer/Theme.swift
++++ b/Sources/LoomUI/Renderer/Theme.swift
+@@ -1,8 +1,5 @@
+ import Foundation
+ import LoomCore
+-#if os(Windows)
+-import WinSDK
+-#endif
+ 
+ public struct Ink: Hashable {
+     public var r, g, b, a: Double
+@@ -242,9 +239,6 @@
+ 
+     public static func warn(_ text: String) {
+         record?(text)
+-        #if os(Windows)
+-        guard let handle = GetStdHandle(STD_ERROR_HANDLE), handle != INVALID_HANDLE_VALUE else { return }
+-        #endif
+-        try? FileHandle.standardError.write(contentsOf: Data(("LoomDesktop: " + text + "\n").utf8))
+-    }
+-}
++        loomWriteStandardError("LoomDesktop: " + text + "\n")
++    }
++}

@@ -1,0 +1,92 @@
+name: LoomUI Windows build tool and macOS compatibility
+on:
+  push:
+    branches: ['verify/portable-repair-81804f15fb20c5e7']
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'jabrailkhalil/Loom' && github.actor == 'jabrailkhalil' && github.ref == 'refs/heads/verify/portable-repair-81804f15fb20c5e7'
+    name: portable (windows-latest, ${{ matrix.variant }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        variant: [baseline, timestamps, tokens]
+    timeout-minutes: 180
+    env:
+      LOOM_PORTABLE: '1'
+    steps:
+      - name: Use LF in both trees
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jabrailkhalil/Loom
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 'ebb37ac0c99b756e72dae5ecca48582db5d92ff6'
+          path: app
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - run: swift --version
+      - name: Check isolated Swift build and controls
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then python check.py ebb37ac0c99b756e72dae5ecca48582db5d92ff6 ${{ matrix.variant }}; else python3 check.py ebb37ac0c99b756e72dae5ecca48582db5d92ff6 ${{ matrix.variant }}; fi
+      - name: Check for Swift toolchain process faults
+        if: failure()
+        shell: pwsh
+        run: |
+          $events = Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000;StartTime=(Get-Date).AddHours(-3)} -ErrorAction SilentlyContinue
+          foreach ($entry in $events) {
+            $fields = $entry.Properties
+            if ($fields.Count -gt 6 -and $fields[0].Value -match '^(swift[a-z-]*|clang|lld-link)\.exe$') {
+              Write-Output ("Swift process fault {0} code {1}" -f $fields[0].Value,$fields[6].Value)
+            }
+          }
+  native:
+    if: github.repository == 'jabrailkhalil/Loom' && github.actor == 'jabrailkhalil' && github.ref == 'refs/heads/verify/portable-repair-81804f15fb20c5e7'
+    name: Validate renderer deployment compatibility
+    runs-on: macos-latest
+    timeout-minutes: 100
+    steps:
+      - name: Use LF in both trees
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jabrailkhalil/Loom
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 'ebb37ac0c99b756e72dae5ecca48582db5d92ff6'
+          path: app
+          persist-credentials: false
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os != 'Windows'
+        with:
+          swift-version: '6.2.3'
+      - run: swift --version
+      - name: Build the compatibility patch and run LoomTests
+        shell: bash
+        working-directory: app
+        run: |
+          test "$(git rev-parse HEAD)" = "ebb37ac0c99b756e72dae5ecca48582db5d92ff6"
+          test -z "$(git status --porcelain)"
+          flags=(-Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types)
+          for target in LoomGeometry LoomCore LoomCompiler LoomCoreAnimation; do
+            swift build --target "$target" "${flags[@]}"
+          done
+          swift test --filter LoomTests "${flags[@]}"
