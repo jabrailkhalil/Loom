@@ -1,0 +1,52 @@
+name: Check shared override timestamps
+on:
+  push:
+    branches: ['verify/simplify-3d298d44e62b71e9']
+permissions:
+  contents: read
+jobs:
+  portable:
+    if: github.repository == 'jabrailkhalil/Loom' && github.actor == 'jabrailkhalil' && github.ref == 'refs/heads/verify/simplify-3d298d44e62b71e9'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-24.04, windows-latest]
+    timeout-minutes: 65
+    env:
+      LOOM_PORTABLE: '1'
+    steps:
+      - name: Use LF in both trees
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jabrailkhalil/Loom
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: '698e3384d01656a05b6945e9a9228ee4f62dd6fd'
+          path: app
+          persist-credentials: false
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app
+      - name: Import Swift signing keys
+        if: runner.os == 'Linux'
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os != 'Windows'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - run: swift --version
+      - name: Test base, candidate, wrong-date control and restored tree
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then python check.py 698e3384d01656a05b6945e9a9228ee4f62dd6fd; else python3 check.py 698e3384d01656a05b6945e9a9228ee4f62dd6fd; fi
