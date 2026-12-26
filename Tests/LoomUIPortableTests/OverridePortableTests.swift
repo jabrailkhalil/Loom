@@ -7,12 +7,18 @@ final class OverridePortableTests: XCTestCase {
         let date = Date(timeIntervalSince1970: 100)
         let base = versioning.base(id: "chat")
         let record = LoomOverrideRecord(id: "chat", base: base, baseSource: "old", source: "new", request: "Wider",
-                                        diff: "+width", created: date, updated: date, state: .pending, attempts: 2)
+                                        diff: "+width", created: date, updated: Date(timeIntervalSince1970: 160.1236),
+                                        state: .pending, attempts: 2)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: record.encoded()) as? [String: Any])
         XCTAssertEqual(LoomOverrideBase(json: json["base"]), base)
         XCTAssertEqual(json["state"] as? String, "pending")
         XCTAssertEqual(json["request"] as? String, "Wider")
         XCTAssertEqual(json["attempts"] as? Int, 2)
+        XCTAssertEqual((json["created"] as? NSNumber)?.doubleValue, 100)
+        XCTAssertEqual((json["updated"] as? NSNumber)?.doubleValue, 160.124)
+        let report = record.report
+        XCTAssertEqual(report["made"] as? String, "1970-01-01T00:01:40Z")
+        XCTAssertEqual(report["changed"] as? String, "1970-01-01T00:02:40Z")
     }
 
     func testEditingAfterUndoReplacesTheRedoBranch() throws {
