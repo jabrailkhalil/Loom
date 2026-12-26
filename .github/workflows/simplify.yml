@@ -1,0 +1,41 @@
+name: Verify override dates on Windows with bounded compiler parallelism
+on:
+  push:
+    branches: ['verify/simplify-1554b3d8a99d736a']
+permissions:
+  contents: read
+jobs:
+  portable:
+    if: github.repository == 'jabrailkhalil/Loom' && github.actor == 'jabrailkhalil' && github.ref == 'refs/heads/verify/simplify-1554b3d8a99d736a'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    timeout-minutes: 100
+    env:
+      LOOM_PORTABLE: '1'
+    steps:
+      - name: Use LF in both trees
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jabrailkhalil/Loom
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: '698e3384d01656a05b6945e9a9228ee4f62dd6fd'
+          path: app
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - run: swift --version
+      - name: Test base, candidate, wrong-date control and restored tree
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then python check.py 698e3384d01656a05b6945e9a9228ee4f62dd6fd; else python3 check.py 698e3384d01656a05b6945e9a9228ee4f62dd6fd; fi
