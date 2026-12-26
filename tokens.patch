@@ -1,0 +1,29 @@
+diff --git a/Sources/LoomUI/Portable/TokenSelection.swift b/Sources/LoomUI/Portable/TokenSelection.swift
+--- a/Sources/LoomUI/Portable/TokenSelection.swift
++++ b/Sources/LoomUI/Portable/TokenSelection.swift
+@@ -37,12 +37,10 @@
+ 
+     private(set) var tokens: [LoomInputToken] = []
+     private var failed: [Int64] = []
+-    private var text = ""
++    private var binding = LoomSearchFieldBinding()
+ 
+     mutating func typed(_ text: String) -> Bool {
+-        guard text != self.text else { return false }
+-        self.text = text
+-        return true
++        binding.edited(text)
+     }
+ 
+     mutating func removed(leaving list: [LoomInputToken]) -> [LoomInputToken] {
+diff --git a/Tests/LoomUIPortableTests/TokenSelectionTests.swift b/Tests/LoomUIPortableTests/TokenSelectionTests.swift
+--- a/Tests/LoomUIPortableTests/TokenSelectionTests.swift
++++ b/Tests/LoomUIPortableTests/TokenSelectionTests.swift
+@@ -28,6 +28,7 @@
+ 
+     func testTheFieldReportsEachChangeOnce() {
+         var state = LoomTokenFieldState()
++        XCTAssertFalse(state.typed(""))
+         XCTAssertTrue(state.typed("a"))
+         XCTAssertFalse(state.typed("a"))
+         let list = Value.list([.record(["id": .int(1), "title": .string("T1")]), .record(["id": .int(2), "title": .string("T2")])])
