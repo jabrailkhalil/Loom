@@ -1,0 +1,53 @@
+name: Validate portable changes using the stock Windows build
+on:
+  push:
+    branches: ['verify/portable-9794cba95fb0d5c5']
+permissions:
+  contents: read
+jobs:
+  portable:
+    if: github.repository == 'jabrailkhalil/Loom' && github.actor == 'jabrailkhalil' && github.ref == 'refs/heads/verify/portable-9794cba95fb0d5c5'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        variant: [baseline, timestamps, tokens]
+    timeout-minutes: 150
+    env:
+      MSYS2_ARG_CONV_EXCL: '/STACK:'
+    steps:
+      - name: Use LF in both trees
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: jabrailkhalil/Loom
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 'ebb37ac0c99b756e72dae5ecca48582db5d92ff6'
+          path: app
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - run: swift --version
+      - name: Check isolated Swift build and controls
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then python check.py ebb37ac0c99b756e72dae5ecca48582db5d92ff6 ${{ matrix.variant }}; else python3 check.py ebb37ac0c99b756e72dae5ecca48582db5d92ff6 ${{ matrix.variant }}; fi
+      - name: Check for Swift toolchain process faults
+        if: failure()
+        shell: pwsh
+        run: |
+          $events = Get-WinEvent -FilterHashtable @{LogName='Application';Id=1000;StartTime=(Get-Date).AddHours(-3)} -ErrorAction SilentlyContinue
+          foreach ($entry in $events) {
+            $fields = $entry.Properties
+            if ($fields.Count -gt 6 -and $fields[0].Value -match '^(swift[a-z-]*|clang|lld-link)\.exe$') {
+              Write-Output ("Swift process fault {0} code {1}" -f $fields[0].Value,$fields[6].Value)
+            }
+          }
