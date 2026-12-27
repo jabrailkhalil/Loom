@@ -44,7 +44,7 @@ extension Typesetter.Placed {
             for scalar in character.unicodeScalars {
                 let glyph = block.glyph(line, byte)
                 (left, right) = (min(left, glyph.left, glyph.right), max(right, glyph.left, glyph.right))
-                byte += scalar.utf8.count
+                byte += UTF8.width(scalar)
             }
             return min(left, width)...min(right, width)
         }

@@ -308,6 +308,18 @@ public protocol LoomFrameDriver: AnyObject {
     func loomFrames(maxFps: Double, _ tick: @escaping (Double) -> Void) -> () -> Void
 }
 
+package func loomWriteStandardError(_ message: String) {
+    #if os(Windows)
+    guard let handle = GetStdHandle(STD_ERROR_HANDLE), handle != INVALID_HANDLE_VALUE else { return }
+    #endif
+    let text = Data(message.utf8)
+    if #available(macOS 10.15.4, iOS 13.4, tvOS 13.4, watchOS 6.2, *) {
+        try? FileHandle.standardError.write(contentsOf: text)
+    } else {
+        FileHandle.standardError.write(text)
+    }
+}
+
 public final class LoomLibraries {
     private struct Implementations<Body> {
         var local: [String: Body] = [:]
@@ -426,15 +438,7 @@ public final class LoomLibraries {
     }
 
     public static var onLateImplementation: (String) -> Void = { name in
-        #if os(Windows)
-        guard let handle = GetStdHandle(STD_ERROR_HANDLE), handle != INVALID_HANDLE_VALUE else { return }
-        #endif
-        let text = Data("Loom: \(name) was implemented after a document took its libraries, which goes on without it\n".utf8)
-        if #available(macOS 10.15.4, iOS 13.4, tvOS 13.4, watchOS 6.2, *) {
-            try? FileHandle.standardError.write(contentsOf: text)
-        } else {
-            FileHandle.standardError.write(text)
-        }
+        loomWriteStandardError("Loom: \(name) was implemented after a document took its libraries, which goes on without it\n")
     }
 
     private var missed: Set<String> = []

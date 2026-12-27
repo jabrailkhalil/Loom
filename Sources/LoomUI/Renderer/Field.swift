@@ -419,7 +419,7 @@ struct FieldLayout {
         let first = max(prefix, block.start(line))
         var last = min(prefix + edit.text.utf8.count, block.end(line))
         if line + 1 < block.lines, !continues(line) {
-            while last > first, let scalar = scalar(before: last), Character(scalar).isNewline { last -= scalar.utf8.count }
+            while last > first, let scalar = scalar(before: last), Character(scalar).isNewline { last -= UTF8.width(scalar) }
         }
         return first <= last ? first...last : nil
     }

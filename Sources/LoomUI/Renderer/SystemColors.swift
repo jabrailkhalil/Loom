@@ -2,15 +2,15 @@
 import AppKit
 
 enum SystemColors {
-    static func inks(dark: Bool) -> [String: Ink] {
-        let colors: [String: NSColor] = ["systemBlue": .systemBlue, "systemTeal": .systemTeal, "systemOrange": .systemOrange, "systemYellow": .systemYellow]
-        var inks: [String: Ink] = [:]
+    static func apply(to colors: inout [String: Ink], dark: Bool) {
+        guard #available(macOS 11, *) else { return }
+        let system: [String: NSColor] = ["systemBlue": .systemBlue, "systemTeal": .systemTeal, "systemOrange": .systemOrange, "systemYellow": .systemYellow]
         NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
-            inks = colors.compactMapValues { color in
-                color.usingColorSpace(.sRGB).map { Ink(Double($0.redComponent), Double($0.greenComponent), Double($0.blueComponent)) }
+            for (name, value) in system {
+                guard let color = value.usingColorSpace(.sRGB) else { continue }
+                colors[name] = Ink(Double(color.redComponent), Double(color.greenComponent), Double(color.blueComponent))
             }
         }
-        return inks
     }
 }
 #endif

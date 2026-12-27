@@ -45,17 +45,17 @@ public enum LoomCheckFix {
 
         init?(_ file: URL, from old: String, to new: String) {
             guard old != new, let data = try? Data(contentsOf: file) else { return nil }
-            let mark = data.dropLast(old.utf8.count)
-            guard mark.isEmpty || Array(mark) == [0xEF, 0xBB, 0xBF], data.dropFirst(mark.count).elementsEqual(old.utf8) else { return nil }
-            (self.file, before, after) = (file, data, mark + Data(new.utf8))
+            guard data.elementsEqual(old.utf8) || (data.starts(with: [0xEF, 0xBB, 0xBF]) && data.dropFirst(3).elementsEqual(old.utf8)) else { return nil }
+            (self.file, before, after) = (file, data, data.dropLast(old.utf8.count) + Data(new.utf8))
             diff = LoomPortableAST.shortDiff(from: old, to: new, name: file.deletingPathExtension().lastPathComponent)
         }
 
         func write(inside folder: URL) throws {
-            let target = file.resolvedFile, root = folder.resolvedFile.path
+            let target = file.resolvedFile, root = folder.resolvedFile.path, parent = target.deletingLastPathComponent()
             guard target.path.hasPrefix(root.hasSuffix("/") ? root : root + "/") else { throw LoomToolError("it is a link that leads out of \(folder.path)") }
+            guard FileManager.default.isWritableFile(atPath: parent.path) else { throw LoomToolError("its folder is read-only") }
             guard try Data(contentsOf: target) == before else { throw LoomToolError("it changed during the check") }
-            try after.write(to: target, options: target.deletingLastPathComponent().allowsAtomicWrites ? .atomic : [])
+            try after.write(to: target, options: parent.allowsAtomicWrites ? .atomic : [])
         }
     }
 }
