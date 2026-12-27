@@ -1,0 +1,12 @@
+diff --git a/Sources/LoomCompiler/SyntaxAPI.swift b/Sources/LoomCompiler/SyntaxAPI.swift
+--- a/Sources/LoomCompiler/SyntaxAPI.swift
++++ b/Sources/LoomCompiler/SyntaxAPI.swift
+@@ -265,7 +265,7 @@
+         guard nameStart > keyword, nameStart < utf8.endIndex, isASCIIWordStart(utf8[nameStart]) else {
+             return nil
+         }
+-        return nameStart ..< skipWordChars(source, from: utf8.index(after: nameStart))
++        return keyword ..< skipWordChars(source, from: utf8.index(after: nameStart))
+     }
+ 
+     private static func commentAndStringRanges(_ source: String) -> [Range<Int>] {
