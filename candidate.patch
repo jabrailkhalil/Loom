@@ -1,0 +1,44 @@
+diff --git a/Sources/LoomCore/DocumentScope.swift b/Sources/LoomCore/DocumentScope.swift
+--- a/Sources/LoomCore/DocumentScope.swift
++++ b/Sources/LoomCore/DocumentScope.swift
+@@ -11,10 +11,6 @@
+ 
+     private final class Destination {
+         weak var runtime: LoomRuntime?
+-
+-        init(_ runtime: LoomRuntime) {
+-            self.runtime = runtime
+-        }
+     }
+ 
+     private let lock = NSLock()
+@@ -40,7 +36,9 @@
+         destinations.removeAll { $0.runtime == nil }
+         if destinations.contains(where: { $0.runtime === runtime }) { return true }
+         guard destinations.count < 16 else { return false }
+-        destinations.append(Destination(runtime))
++        let destination = Destination()
++        destination.runtime = runtime
++        destinations.append(destination)
+         runtime.documentScope = self
+         return true
+     }
+@@ -104,7 +102,6 @@
+         let messages = self.messages
+         self.messages.removeAll(keepingCapacity: true)
+         scheduled = false
+-        destinations.removeAll { $0.runtime == nil }
+         let destinations = self.destinations
+         lock.unlock()
+         for (topic, payload) in messages {
+diff --git a/Tests/LoomTests/PluginSecurityTests.swift b/Tests/LoomTests/PluginSecurityTests.swift
+--- a/Tests/LoomTests/PluginSecurityTests.swift
++++ b/Tests/LoomTests/PluginSecurityTests.swift
+@@ -45,6 +45,7 @@
+         let runtime = LoomRuntime(document: document, libraries: libraries, trust: .user)
+         runtime.handle("log", [.string(String(repeating: "\u{20AC}", count: 700))])
+         XCTAssertEqual(scope.journalEntries, [String(repeating: "\u{20AC}", count: 682)])
++        XCTAssertTrue(scope.attach(runtime) && runtime.documentScope === scope)
+     }
+ 
+     func testTimerLimitStopsTheAction() throws {

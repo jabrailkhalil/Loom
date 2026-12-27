@@ -1,0 +1,30 @@
+name: Verify the shared Swift implementation
+on:
+  push:
+    branches: ['verify/shared-02cd2139f0bded1e41']
+permissions:
+  contents: read
+jobs:
+  Regression:
+    if: github.repository == 'jabrailkhalil/Loom' && github.actor == 'jabrailkhalil' && github.ref == 'refs/heads/verify/shared-02cd2139f0bded1e41'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 'ad71ef5122c8096ca2ab96bebe01b7035aecf74a'
+          path: app
+          persist-credentials: false
+      - name: Import Swift signing keys
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Test clean source, patch, negative control and restoration
+        working-directory: app
+        run: python3 -B ../check.py ad71ef5122c8096ca2ab96bebe01b7035aecf74a 2530fec2cbab838619856b3dc4440d940afbaf188f0c04aca085e827424f16af 36cc2e44741eab2245cea7472d267b9224b66ae3c6643bd15bfda5eb0a08820d . PluginSecurityTests testAShortenedJournalEntryKeepsWholeCharacters PluginSecurityTests.swift 48

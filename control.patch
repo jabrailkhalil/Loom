@@ -1,0 +1,12 @@
+diff --git a/Sources/LoomCore/DocumentScope.swift b/Sources/LoomCore/DocumentScope.swift
+--- a/Sources/LoomCore/DocumentScope.swift
++++ b/Sources/LoomCore/DocumentScope.swift
+@@ -39,7 +39,7 @@
+         let destination = Destination()
+         destination.runtime = runtime
+         destinations.append(destination)
+-        runtime.documentScope = self
++        runtime.documentScope = nil
+         return true
+     }
+ 
