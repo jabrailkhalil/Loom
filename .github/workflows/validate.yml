@@ -1,0 +1,30 @@
+name: Verify the shared Swift implementation
+on:
+  push:
+    branches: ['verify/shared-64fc8f248a8d89bf91']
+permissions:
+  contents: read
+jobs:
+  Regression:
+    if: github.repository == 'jabrailkhalil/Loom' && github.actor == 'jabrailkhalil' && github.ref == 'refs/heads/verify/shared-64fc8f248a8d89bf91'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 'ad71ef5122c8096ca2ab96bebe01b7035aecf74a'
+          path: app
+          persist-credentials: false
+      - name: Import Swift signing keys
+        shell: bash
+        run: curl --fail --silent --show-error --location --compressed https://www.swift.org/keys/all-keys.asc | gpg --batch --import -
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        with:
+          swift-version: '6.2.3'
+      - name: Test clean source, patch, negative control and restoration
+        working-directory: app
+        run: python3 -B ../check.py ad71ef5122c8096ca2ab96bebe01b7035aecf74a 5e54db7ab60ccc372fb345728652c298b8d17d637daf7ff8cf1c623287ca41bf 25ef0d34842542ed8da0deb808071480fb724696f12d1d8eac9a1c06e1c03efb . CubeGeometryTests testFaceTransformIdentityForFrontAndRotatedForBack CubeGeometryTests.swift 15

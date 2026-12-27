@@ -1,0 +1,12 @@
+diff --git a/Sources/LoomCore/CubeGeometry.swift b/Sources/LoomCore/CubeGeometry.swift
+--- a/Sources/LoomCore/CubeGeometry.swift
++++ b/Sources/LoomCore/CubeGeometry.swift
+@@ -21,7 +21,7 @@
+             t = t.translatedBy(x: width, y: 0, z: 0)
+         }
+         let d = width / 2
+-        return pivoted(t, dx: d, dy: 0)
++        return pivoted(t, dx: -d, dy: 0)
+     }
+ 
+     public static func sublayerTransform(progress: CGFloat, direction: CGFloat, half: CGFloat) -> LoomTransform3D {
