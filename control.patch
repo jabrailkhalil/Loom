@@ -1,0 +1,12 @@
+diff --git a/Sources/LoomUI/Portable/ImageCorners.swift b/Sources/LoomUI/Portable/ImageCorners.swift
+--- a/Sources/LoomUI/Portable/ImageCorners.swift
++++ b/Sources/LoomUI/Portable/ImageCorners.swift
+@@ -111,7 +111,7 @@
+             for column in place.columns {
+                 let alpha = mask.bytes[source + column * 4 + 3]
+                 if alpha == 255 { continue }
+-                body(target + column * 4, alpha)
++                body(target + column, alpha)
+             }
+         }
+     }

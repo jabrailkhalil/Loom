@@ -1,0 +1,59 @@
+diff --git a/Sources/LoomUI/Portable/ImageCorners.swift b/Sources/LoomUI/Portable/ImageCorners.swift
+--- a/Sources/LoomUI/Portable/ImageCorners.swift
++++ b/Sources/LoomUI/Portable/ImageCorners.swift
+@@ -89,33 +89,29 @@
+             guard let place = corner.placement(side: mask.side, width: width, height: height) else { continue }
+             if #available(macOS 26, *) {
+                 var bytes = pixels.mutableSpan
+-                multiply(&bytes, rowBytes: rowBytes, by: mask, at: place)
++                nonOpaquePixels(of: mask, rowBytes: rowBytes, at: place) { target, alpha in
++                    bytes[target] = multiplied(bytes[target], alpha)
++                    bytes[target + 1] = multiplied(bytes[target + 1], alpha)
++                    bytes[target + 2] = multiplied(bytes[target + 2], alpha)
++                    bytes[target + 3] = multiplied(bytes[target + 3], alpha)
++                }
+                 continue
+             }
+             let base = pixels.startIndex
+-            for row in place.rows {
+-                let target = (place.y + row) * rowBytes + place.x * 4, source = row * mask.rowBytes
+-                for column in place.columns {
+-                    let alpha = mask.bytes[source + column * 4 + 3]
+-                    if alpha == 255 { continue }
+-                    for i in (base + target + column * 4) ..< (base + target + column * 4 + 4) { pixels[i] = multiplied(pixels[i], alpha) }
+-                }
++            nonOpaquePixels(of: mask, rowBytes: rowBytes, at: place) { target, alpha in
++                for i in (base + target) ..< (base + target + 4) { pixels[i] = multiplied(pixels[i], alpha) }
+             }
+         }
+     }
+ 
+-    @available(macOS 10.14.4, *)
+-    private static func multiply(_ bytes: inout MutableSpan<UInt8>, rowBytes: Int, by mask: LoomImageCornerMask, at place: (x: Int, y: Int, columns: Range<Int>, rows: Range<Int>)) {
++    private static func nonOpaquePixels(of mask: LoomImageCornerMask, rowBytes: Int, at place: (x: Int, y: Int, columns: Range<Int>, rows: Range<Int>),
++                                        _ body: (_ target: Int, _ alpha: UInt8) -> Void) {
+         for row in place.rows {
+             let target = (place.y + row) * rowBytes + place.x * 4, source = row * mask.rowBytes
+             for column in place.columns {
+                 let alpha = mask.bytes[source + column * 4 + 3]
+                 if alpha == 255 { continue }
+-                let i = target + column * 4
+-                bytes[i] = multiplied(bytes[i], alpha)
+-                bytes[i + 1] = multiplied(bytes[i + 1], alpha)
+-                bytes[i + 2] = multiplied(bytes[i + 2], alpha)
+-                bytes[i + 3] = multiplied(bytes[i + 3], alpha)
++                body(target + column * 4, alpha)
+             }
+         }
+     }
+diff --git a/Tests/LoomUIPortableTests/ImageCornersTests.swift b/Tests/LoomUIPortableTests/ImageCornersTests.swift
+--- a/Tests/LoomUIPortableTests/ImageCornersTests.swift
++++ b/Tests/LoomUIPortableTests/ImageCornersTests.swift
+@@ -66,6 +66,7 @@
+         let mask = LoomImageCornerMask(bytes: [0, 0, 0, 128], side: 1, rowBytes: 4)
+         LoomImageCorners.round(&pixels, width: 2, height: 1, rowBytes: 8, options: LoomImageOptions(topLeft: 1), scale: 1) { _, _ in mask }
+         XCTAssertEqual(Array(pixels), [100, 50, 25, 64, 255, 255, 255, 255])
++        XCTAssertEqual(rounded(4, 1, LoomImageOptions(radius: 2)).alpha(3, 0), 36)
+     }
+ 
+     func testBuffersAndMasksThatAreTooShortAreLeftAlone() {
