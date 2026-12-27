@@ -21,10 +21,7 @@ public enum LoomCubeGeometry {
             t = t.translatedBy(x: width, y: 0, z: 0)
         }
         let d = width / 2
-        return LoomTransform3D.identity
-            .translatedBy(x: -d, y: 0, z: 0)
-            .concatenating(t)
-            .concatenating(LoomTransform3D.identity.translatedBy(x: d, y: 0, z: 0))
+        return pivoted(t, dx: d, dy: 0)
     }
 
     public static func sublayerTransform(progress: CGFloat, direction: CGFloat, half: CGFloat) -> LoomTransform3D {

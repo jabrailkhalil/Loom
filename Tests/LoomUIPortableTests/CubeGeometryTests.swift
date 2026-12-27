@@ -12,6 +12,7 @@ final class CubeGeometryTests: XCTestCase {
         XCTAssertEqual(right.m11, 0, accuracy: 1e-6)
         XCTAssertEqual(right.m33, 0, accuracy: 1e-6)
         XCTAssertEqual(right.m13, 1, accuracy: 1e-6)
+        XCTAssertEqual(right.m41, -100, accuracy: 1e-6)
 
         let left = LoomCubeGeometry.faceTransform(index: 1, width: 200, direction: -1)
         XCTAssertEqual(left.m11, 0, accuracy: 1e-6)
