@@ -1,8 +1,5 @@
 import Foundation
 import LoomCore
-#if os(Windows)
-import WinSDK
-#endif
 
 public struct Ink: Hashable {
     public var r, g, b, a: Double
@@ -108,7 +105,8 @@ public struct Palette {
     var baseGlassTint: (_ appearance: String?) -> Ink? = { _ in nil }
     var wallpaper: () -> (mode: LoomWallpaperMode?, phase: Int) = { (nil, 0) }
 
-    private static let telegram: [String: (day: UInt32, night: UInt32)] = [
+    private static let telegram: [String: (day: UInt32, night: UInt32?)] = [
+        "background": (0xefeff3ff, nil), "groupedBackground": (0xefeff3ff, nil),
         "highlight": (0xf0f0f3ff, 0x323236ff), "grayIcon": (0x9e9ea3ff, 0x7d7d82ff),
         "storyUnreadStart": (0x34c76fff, 0x34c76fff), "storyUnreadEnd": (0x3da1fdff, 0x3da1fdff), "storyRead": (0xd8d8e1ff, 0x55555aff),
     ]
@@ -130,14 +128,9 @@ public struct Palette {
         if entry == nil, let file { throw Failure("no theme \(name) in \(file.path); available: \(entries.keys.sorted().joined(separator: ", "))") }
         let dark = entry?.isDark ?? (name == "Night" || name == "dark")
         isDark = dark
-        colors = LoomThemeDefaults.colors(dark: dark).merging(Self.telegram.mapValues { dark ? $0.night : $0.day }) { $1 }.mapValues(Ink.init(rgba:))
-        if !dark {
-            let background = Ink(rgb: 0xefeff3)
-            colors["background"] = background
-            colors["groupedBackground"] = background
-        }
+        colors = LoomThemeDefaults.colors(dark: dark).merging(Self.telegram.compactMapValues { dark ? $0.night : $0.day }) { $1 }.mapValues(Ink.init(rgba:))
         #if os(macOS)
-        colors.merge(SystemColors.inks(dark: dark)) { $1 }
+        applySystemColors(to: &colors, dark: dark)
         #endif
         for (key, text) in entry?.colors ?? [:] {
             guard let rgba = ColorRef.hexRGBA(text) else { throw Failure("bad color \(text) for \(key)") }
@@ -242,9 +235,6 @@ public enum Log {
 
     public static func warn(_ text: String) {
         record?(text)
-        #if os(Windows)
-        guard let handle = GetStdHandle(STD_ERROR_HANDLE), handle != INVALID_HANDLE_VALUE else { return }
-        #endif
-        try? FileHandle.standardError.write(contentsOf: Data(("LoomDesktop: " + text + "\n").utf8))
+        loomWriteStandardError("LoomDesktop: " + text + "\n")
     }
 }

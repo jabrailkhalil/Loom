@@ -52,10 +52,11 @@ public enum LoomCheckFix {
         }
 
         func write(inside folder: URL) throws {
-            let target = file.resolvedFile, root = folder.resolvedFile.path
+            let target = file.resolvedFile, root = folder.resolvedFile.path, parent = target.deletingLastPathComponent()
             guard target.path.hasPrefix(root.hasSuffix("/") ? root : root + "/") else { throw LoomToolError("it is a link that leads out of \(folder.path)") }
+            guard FileManager.default.isWritableFile(atPath: parent.path) else { throw LoomToolError("its folder is read-only") }
             guard try Data(contentsOf: target) == before else { throw LoomToolError("it changed during the check") }
-            try after.write(to: target, options: target.deletingLastPathComponent().allowsAtomicWrites ? .atomic : [])
+            try after.write(to: target, options: parent.allowsAtomicWrites ? .atomic : [])
         }
     }
 }
