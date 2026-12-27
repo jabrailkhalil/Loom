@@ -1,8 +1,5 @@
 import Foundation
 import LoomCore
-#if os(Windows)
-import WinSDK
-#endif
 
 public struct Ink: Hashable {
     public var r, g, b, a: Double
@@ -132,12 +129,10 @@ public struct Palette {
         isDark = dark
         colors = LoomThemeDefaults.colors(dark: dark).merging(Self.telegram.mapValues { dark ? $0.night : $0.day }) { $1 }.mapValues(Ink.init(rgba:))
         if !dark {
-            let background = Ink(rgb: 0xefeff3)
-            colors["background"] = background
-            colors["groupedBackground"] = background
+            for key in ["background", "groupedBackground"] { colors[key] = Ink(rgb: 0xefeff3) }
         }
         #if os(macOS)
-        colors.merge(SystemColors.inks(dark: dark)) { $1 }
+        applySystemColors(to: &colors, dark: dark)
         #endif
         for (key, text) in entry?.colors ?? [:] {
             guard let rgba = ColorRef.hexRGBA(text) else { throw Failure("bad color \(text) for \(key)") }
@@ -242,9 +237,6 @@ public enum Log {
 
     public static func warn(_ text: String) {
         record?(text)
-        #if os(Windows)
-        guard let handle = GetStdHandle(STD_ERROR_HANDLE), handle != INVALID_HANDLE_VALUE else { return }
-        #endif
-        try? FileHandle.standardError.write(contentsOf: Data(("LoomDesktop: " + text + "\n").utf8))
+        loomWriteStandardError("LoomDesktop: " + text + "\n")
     }
 }
