@@ -1,0 +1,26 @@
+diff --git a/Sources/LoomCore/CubeGeometry.swift b/Sources/LoomCore/CubeGeometry.swift
+--- a/Sources/LoomCore/CubeGeometry.swift
++++ b/Sources/LoomCore/CubeGeometry.swift
+@@ -21,10 +21,7 @@
+             t = t.translatedBy(x: width, y: 0, z: 0)
+         }
+         let d = width / 2
+-        return LoomTransform3D.identity
+-            .translatedBy(x: -d, y: 0, z: 0)
+-            .concatenating(t)
+-            .concatenating(LoomTransform3D.identity.translatedBy(x: d, y: 0, z: 0))
++        return pivoted(t, dx: d, dy: 0)
+     }
+ 
+     public static func sublayerTransform(progress: CGFloat, direction: CGFloat, half: CGFloat) -> LoomTransform3D {
+diff --git a/Tests/LoomUIPortableTests/CubeGeometryTests.swift b/Tests/LoomUIPortableTests/CubeGeometryTests.swift
+--- a/Tests/LoomUIPortableTests/CubeGeometryTests.swift
++++ b/Tests/LoomUIPortableTests/CubeGeometryTests.swift
+@@ -12,6 +12,7 @@
+         XCTAssertEqual(right.m11, 0, accuracy: 1e-6)
+         XCTAssertEqual(right.m33, 0, accuracy: 1e-6)
+         XCTAssertEqual(right.m13, 1, accuracy: 1e-6)
++        XCTAssertEqual(right.m41, 100, accuracy: 1e-6)
+ 
+         let left = LoomCubeGeometry.faceTransform(index: 1, width: 200, direction: -1)
+         XCTAssertEqual(left.m11, 0, accuracy: 1e-6)
