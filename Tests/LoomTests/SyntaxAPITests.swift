@@ -6,6 +6,7 @@ final class SyntaxAPITests: XCTestCase {
         let source = "state total = 0\nstate q = \"open\nstate rows = [] from db.rows()"
         XCTAssertEqual(Set(LoomSyntax.lexed(source).tokens.map(\.loc.line)), [1, 2, 3])
         XCTAssertNil(DocumentSymbols.scan(source).states.first { $0.name == "total" }?.sourceCall)
+        XCTAssertEqual(LoomSyntax.stateSlots("state a = 1\nlet 9 = 2\nvar c = 3"), ["a", "c"])
     }
 
     func testStringTokenKindsKeepEscapesAndLiteralInterpolationMarkers() {

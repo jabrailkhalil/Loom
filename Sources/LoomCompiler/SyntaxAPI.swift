@@ -234,14 +234,12 @@ public enum LoomSyntax {
                 i = afterKeyword
                 continue
             }
-            let nameStart = skipWhitespace(source, from: afterKeyword)
-            guard nameStart > afterKeyword && nameStart < end && isASCIIWordStart(utf8[nameStart]) else {
+            guard let nameRange = nameRange(source, after: afterKeyword) else {
                 i = afterKeyword
                 continue
             }
-            let nameEnd = skipWordChars(source, from: utf8.index(after: nameStart))
-            let name = String(source[nameStart ..< nameEnd])
-            let afterNameSpaces = skipWhitespace(source, from: nameEnd)
+            let name = String(source[nameRange])
+            let afterNameSpaces = skipWhitespace(source, from: nameRange.upperBound)
             if afterNameSpaces < end && utf8[afterNameSpaces] == 0x28 {
                 let paramStart = utf8.index(after: afterNameSpaces)
                 var close = paramStart
@@ -261,6 +259,15 @@ public enum LoomSyntax {
         return result
     }
 
+    private static func nameRange(_ source: String, after keyword: String.UTF8View.Index) -> Range<String.UTF8View.Index>? {
+        let utf8 = source.utf8
+        let nameStart = skipWhitespace(source, from: keyword)
+        guard nameStart > keyword, nameStart < utf8.endIndex, isASCIIWordStart(utf8[nameStart]) else {
+            return nil
+        }
+        return nameStart ..< skipWordChars(source, from: utf8.index(after: nameStart))
+    }
+
     private static func commentAndStringRanges(_ source: String) -> [Range<Int>] {
         let (tokens, comments) = lexed(source)
         let strings = tokens.compactMap { token -> Range<Int>? in
@@ -278,23 +285,13 @@ public enum LoomSyntax {
         while i < end {
             let kwStart = skipWhitespace(source, from: i)
             guard kwStart < end else { break }
-            let afterKeyword: String.UTF8View.Index?
-            switch utf8[kwStart] {
-            case 0x73:
-                afterKeyword = matchASCII(utf8, at: kwStart, literal: stateKeyword)
-            case 0x6C:
-                afterKeyword = matchASCII(utf8, at: kwStart, literal: letKeyword)
-            case 0x76:
-                afterKeyword = matchASCII(utf8, at: kwStart, literal: varKeyword)
-            default:
-                afterKeyword = nil
-            }
+            let afterKeyword = matchASCII(utf8, at: kwStart, literal: stateKeyword)
+                ?? matchASCII(utf8, at: kwStart, literal: letKeyword)
+                ?? matchASCII(utf8, at: kwStart, literal: varKeyword)
             if let afterKeyword {
-                let nameStart = skipWhitespace(source, from: afterKeyword)
-                if nameStart > afterKeyword && nameStart < end && isASCIIWordStart(utf8[nameStart]) {
-                    let nameEnd = skipWordChars(source, from: utf8.index(after: nameStart))
-                    slots.append(String(source[nameStart ..< nameEnd]))
-                    i = advanceToNextLineStart(source, from: nameEnd)
+                if let nameRange = nameRange(source, after: afterKeyword) {
+                    slots.append(String(source[nameRange]))
+                    i = advanceToNextLineStart(source, from: nameRange.upperBound)
                     continue
                 }
             }
