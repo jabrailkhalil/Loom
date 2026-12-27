@@ -250,7 +250,8 @@ final class PortableMaterial3DTests: XCTestCase {
             let blocks = Blocks()
             var last: [Int] = []
             for frame in 0 ..< 60 {
-                let sway = 1 + 0.05 * sin(Double(frame)), shown = blocks.steps((0 ..< (frame % 2 == 0 ? 20 : 19)).map { (limit * level * sway * (1 + Double($0) / 40), 0) })
+                let pixels = limit * level * (1 + 0.05 * sin(Double(frame)))
+                let shown = blocks.steps((0 ..< (20 - frame % 2)).map { (pixels * (1 + Double($0) / 40), 0.0) })
                 XCTAssertFalse(zip(shown, last).contains { $0 < $1 }, "\(level) \(frame)")
                 last = shown
             }

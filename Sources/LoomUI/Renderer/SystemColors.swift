@@ -1,16 +1,15 @@
 #if os(macOS)
 import AppKit
 
-enum SystemColors {
-    static func inks(dark: Bool) -> [String: Ink] {
-        let colors: [String: NSColor] = ["systemBlue": .systemBlue, "systemTeal": .systemTeal, "systemOrange": .systemOrange, "systemYellow": .systemYellow]
-        var inks: [String: Ink] = [:]
-        NSAppearance(named: dark ? .darkAqua : .aqua)?.performAsCurrentDrawingAppearance {
-            inks = colors.compactMapValues { color in
-                color.usingColorSpace(.sRGB).map { Ink(Double($0.redComponent), Double($0.greenComponent), Double($0.blueComponent)) }
-            }
-        }
-        return inks
+func applySystemColors(to colors: inout [String: Ink], dark: Bool) {
+    let saved = NSAppearance.current
+    if #available(macOS 10.14, *), let appearance = NSAppearance(named: dark ? .darkAqua : .aqua) {
+        NSAppearance.current = appearance
+    }
+    defer { NSAppearance.current = saved }
+    for (name, value) in [("systemBlue", NSColor.systemBlue), ("systemTeal", NSColor.systemTeal), ("systemOrange", NSColor.systemOrange), ("systemYellow", NSColor.systemYellow)] {
+        guard let color = value.usingColorSpace(.sRGB) else { continue }
+        colors[name] = Ink(Double(color.redComponent), Double(color.greenComponent), Double(color.blueComponent))
     }
 }
 #endif
