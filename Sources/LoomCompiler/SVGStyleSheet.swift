@@ -253,36 +253,24 @@ struct SVGStyleSheet {
 
     private static func write(_ winners: [Declaration], to element: XMLElement) {
         var hasImportant = false
-        for declaration in winners where declaration.isImportant {
-            hasImportant = true
-            break
-        }
-        if !hasImportant {
-            for declaration in winners {
-                if let known = declaration.known {
-                    element.attrs[known] = declaration.value
-                } else {
-                    element.attrs.others[declaration.name] = declaration.value
-                }
+        for declaration in winners {
+            if declaration.isImportant {
+                hasImportant = true
+            } else if let known = declaration.known {
+                element.attrs[known] = declaration.value
+            } else {
+                element.attrs.others[declaration.name] = declaration.value
             }
-            return
         }
+        guard hasImportant else { return }
         let inline = withoutComments(Array((element.attrs[.style] ?? "").utf8))
         let fixed = Set(inlineDeclarations(inline).compactMap { part -> String? in
             guard let colon = part.firstIndex(of: ":"), Self.stripImportant(String(part[part.index(after: colon)...])).isImportant else { return nil }
             return String(part[..<colon]).trimmed(newlines: true).lowercased()
         })
         var important = ""
-        for declaration in winners {
-            if !declaration.isImportant {
-                if let known = declaration.known {
-                    element.attrs[known] = declaration.value
-                } else {
-                    element.attrs.others[declaration.name] = declaration.value
-                }
-            } else if !fixed.contains(declaration.name) {
-                important += "\(declaration.name):\(declaration.value)!important;"
-            }
+        for declaration in winners where declaration.isImportant && !fixed.contains(declaration.name) {
+            important += "\(declaration.name):\(declaration.value)!important;"
         }
         if !important.isEmpty { element.attrs[.style] = important + String(decoding: inline, as: UTF8.self) }
     }
