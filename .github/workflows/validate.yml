@@ -1,0 +1,53 @@
+name: Check Swift directory writes and runtime load
+on:
+  push:
+    branches: ['verify/swift-platform-checks-a3d2e92758f5c9']
+permissions:
+  contents: read
+jobs:
+  focused:
+    if: github.repository == 'jabrailkhalil/Loom' && github.actor == 'jabrailkhalil' && github.ref == 'refs/heads/verify/swift-platform-checks-a3d2e92758f5c9'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    timeout-minutes: 145
+    steps:
+      - name: Keep source files byte-identical
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: runner.os == 'Windows'
+        with:
+          repository: TelegramMessenger/Loom
+          ref: '4758aed92d6f25df0423bbd23851265fe1420fac'
+          path: app
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: runner.os == 'macOS'
+        with:
+          repository: jabrailkhalil/Loom
+          ref: 'ccad3fd56a4d42a7016a5bd849a2284d8d30aa68'
+          path: app
+          persist-credentials: false
+      - name: Select Xcode
+        if: runner.os == 'macOS'
+        run: sudo xcode-select --switch /Applications/Xcode_26.2.app
+      - uses: swift-actions/setup-swift@364295d9c23900ce04d4e5cc708387921b4e50f9
+        if: runner.os == 'macOS'
+        with:
+          swift-version: '6.2.3'
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.2.3-release
+          swift-build: 6.2.3-RELEASE
+      - run: swift --version
+      - name: Run the original workload and controls
+        shell: bash
+        working-directory: app
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then python -B ../check.py; else python3 -B ../check.py; fi
