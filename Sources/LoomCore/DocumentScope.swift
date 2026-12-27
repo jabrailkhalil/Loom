@@ -11,10 +11,6 @@ public final class LoomDocumentScope {
 
     private final class Destination {
         weak var runtime: LoomRuntime?
-
-        init(_ runtime: LoomRuntime) {
-            self.runtime = runtime
-        }
     }
 
     private let lock = NSLock()
@@ -40,7 +36,9 @@ public final class LoomDocumentScope {
         destinations.removeAll { $0.runtime == nil }
         if destinations.contains(where: { $0.runtime === runtime }) { return true }
         guard destinations.count < 16 else { return false }
-        destinations.append(Destination(runtime))
+        let destination = Destination()
+        destination.runtime = runtime
+        destinations.append(destination)
         runtime.documentScope = self
         return true
     }
@@ -104,7 +102,6 @@ public final class LoomDocumentScope {
         let messages = self.messages
         self.messages.removeAll(keepingCapacity: true)
         scheduled = false
-        destinations.removeAll { $0.runtime == nil }
         let destinations = self.destinations
         lock.unlock()
         for (topic, payload) in messages {

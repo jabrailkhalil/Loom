@@ -45,6 +45,7 @@ final class PluginSecurityTests: XCTestCase {
         let runtime = LoomRuntime(document: document, libraries: libraries, trust: .user)
         runtime.handle("log", [.string(String(repeating: "\u{20AC}", count: 700))])
         XCTAssertEqual(scope.journalEntries, [String(repeating: "\u{20AC}", count: 682)])
+        XCTAssertTrue(scope.attach(runtime) && runtime.documentScope === scope)
     }
 
     func testTimerLimitStopsTheAction() throws {
