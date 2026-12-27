@@ -1,0 +1,66 @@
+diff --git a/Sources/LoomCompiler/SVGStyleSheet.swift b/Sources/LoomCompiler/SVGStyleSheet.swift
+--- a/Sources/LoomCompiler/SVGStyleSheet.swift
++++ b/Sources/LoomCompiler/SVGStyleSheet.swift
+@@ -253,36 +253,24 @@
+ 
+     private static func write(_ winners: [Declaration], to element: XMLElement) {
+         var hasImportant = false
+-        for declaration in winners where declaration.isImportant {
+-            hasImportant = true
+-            break
+-        }
+-        if !hasImportant {
+-            for declaration in winners {
+-                if let known = declaration.known {
+-                    element.attrs[known] = declaration.value
+-                } else {
+-                    element.attrs.others[declaration.name] = declaration.value
+-                }
+-            }
+-            return
+-        }
++        for declaration in winners {
++            if declaration.isImportant {
++                hasImportant = true
++            } else if let known = declaration.known {
++                element.attrs[known] = declaration.value
++            } else {
++                element.attrs.others[declaration.name] = declaration.value
++            }
++        }
++        guard hasImportant else { return }
+         let inline = withoutComments(Array((element.attrs[.style] ?? "").utf8))
+         let fixed = Set(inlineDeclarations(inline).compactMap { part -> String? in
+             guard let colon = part.firstIndex(of: ":"), Self.stripImportant(String(part[part.index(after: colon)...])).isImportant else { return nil }
+             return String(part[..<colon]).trimmed(newlines: true).lowercased()
+         })
+         var important = ""
+-        for declaration in winners {
+-            if !declaration.isImportant {
+-                if let known = declaration.known {
+-                    element.attrs[known] = declaration.value
+-                } else {
+-                    element.attrs.others[declaration.name] = declaration.value
+-                }
+-            } else if !fixed.contains(declaration.name) {
+-                important += "\(declaration.name):\(declaration.value)!important;"
+-            }
++        for declaration in winners where declaration.isImportant && !fixed.contains(declaration.name) {
++            important += "\(declaration.name):\(declaration.value)!important;"
+         }
+         if !important.isEmpty { element.attrs[.style] = important + String(decoding: inline, as: UTF8.self) }
+     }
+diff --git a/Tests/LoomTests/SVGStyleSheetTests.swift b/Tests/LoomTests/SVGStyleSheetTests.swift
+--- a/Tests/LoomTests/SVGStyleSheetTests.swift
++++ b/Tests/LoomTests/SVGStyleSheetTests.swift
+@@ -78,6 +78,10 @@
+         XCTAssertEqual(try fill(".a { fill: red }", "class='a' fill='blue'"), red)
+         XCTAssertEqual(try fill(".a { fill: blue }", "class='a' style='fill: red'"), red)
+         XCTAssertEqual(try fill(".a { fill: red !important } #i { fill: blue }"), red)
++        XCTAssertEqual(try fill(".a { stroke: blue !important; fill: red }"), red)
++        let mixed = try compile(".a { fill: blue !important; stroke: blue }", "<rect class='a' style='fill: red !important' width='4' height='4'/>")
++        XCTAssertEqual(mixed.nodes.map(\.fill), [red])
++        XCTAssertEqual(mixed.nodes.map(\.stroke), [blue])
+         XCTAssertEqual(try fill(".a { fill: red ! IMPORTANT }", "class='a' style='fill: blue'"), red)
+         XCTAssertEqual(try fill(".a { fill: blue !important }", "class='a' style='fill: red !important'"), red)
+         XCTAssertEqual(try fill(".a { fill: blue !important }", "class='a' style='fill: red ! IMPORTANT'"), red)
